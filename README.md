@@ -18,6 +18,40 @@ When Windows audio stutters or pops during video playback, it is usually hard to
 
 ---
 
+## How It Works
+
+### 1. Capture & Analysis Pipeline
+
+```mermaid
+flowchart TD
+    A["Video Player / Browser OR Built-in 440 Hz Clean Tone"] --> B["Windows Audio Engine (audiodg.exe)"]
+    B --> C["Audio Driver & Hardware (Speakers / Headphones / USB / BT)"]
+    B -->|"Digital Stream (WASAPI Loopback + Silent Clock Anchor)"| D["WasapiHelper.exe (Native Windows Core Audio)"]
+    E["High-Res OS Timer Monitor"] -->|"Thread Scheduling & DPC Stall Spikes"| D
+    D --> F["Recorded 16-bit PCM .wav"]
+    D --> G["Packet & Latency .telemetry.json"]
+    H["Windows Registry & Audio Scan (diagnostics.py)"] -->|"Drivers, Virtual Audio, Power Plan, Enhancements"| I["DSP Glitch Analyzer & Diagnosis Engine (analyzer.py)"]
+    F -->|"Dropouts, Puf Thumps, Clicks, Tone Purity"| I
+    G -->|"WASAPI Discontinuities & Packet Gaps"| I
+    I --> J["Local Web Dashboard (127.0.0.1:8765) — Zoomable Waveform, Replay & Tailored Fixes"]
+```
+
+### 2. How It Pinpoints Your Root Cause
+
+```mermaid
+flowchart TD
+    S["Record 15s Video Output (WASAPI Loopback)"] --> Q1{"Glitches or WASAPI/OS stalls captured in recording?"}
+    Q1 -->|"No — Digital WAV is 100% clean"| Q2{"Did you still hear 'puf puf' live from speakers?"}
+    Q2 -->|"Yes"| R1["Downstream Hardware / Driver Buffer — Check codec power-saving, USB/BT link, jack, or speakers"]
+    Q2 -->|"No"| R2["Audio was clean during this test"]
+    Q1 -->|"Yes — Glitch is inside Windows"| T["Run Built-in 8s Clean Tone Test (440 Hz)"]
+    T --> Q3{"Does the pure 440 Hz tone ALSO glitch?"}
+    Q3 -->|"Yes"| R3["System-Wide Windows Issue — Fix audio driver, disable virtual audio drivers, or reduce DPC latency"]
+    Q3 -->|"No — Pure tone is smooth"| R4["Browser / Video Player Issue — Disable GPU hardware acceleration or update GPU drivers"]
+```
+
+---
+
 ## Key Features
 
 - **Native WASAPI Loopback Recorder** — Captures the exact digital output leaving Windows to your speakers/headphones, using a silent clock anchor so real-time silence dropouts are preserved accurately instead of skipped.
