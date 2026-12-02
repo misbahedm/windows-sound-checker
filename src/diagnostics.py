@@ -1,0 +1,407 @@
+"""Windows audio & system diagnostics inspector for Sound Checker."""
+
+import json
+import os
+import platform
+import subprocess
+import sys
+import winreg
+from pathlib import Path
+from typing import Any, Dict, List
+
+try:
+    import psutil  # Optional: provides live CPU/RAM/service telemetry when installed
+except ImportError:
+    psutil = None
+
+
+BASE_DIR = Path(__file__).resolve().parent.parent
+WASAPI_SRC = BASE_DIR / "src" / "WasapiHelper.cs"
+WASAPI_EXE = BASE_DIR / "bin" / "WasapiHelper.exe"
+
+CSC_CANDIDATES = [
+    Path(r"C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe"),
+    Path(r"C:\Windows\Microsoft.NET\Framework\v4.0.30319\csc.exe"),
+]
+
+POWER_PLANS = {
+    "381b4222-f694-41f0-9685-ff5bb260df2e": "Balanced",
+    "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c": "High performance",
+    "a1841308-3541-4fab-bc81-f71556f20b4a": "Power saver",
+    "e9a42b02-d5df-448d-aa00-03f14749eb61": "Ultimate Performance",
+}
+
+VIRTUAL_AUDIO_KEYWORDS = [
+    ("wo mic", "WO Mic virtual audio driver"),
+    ("audiorelay", "AudioRelay virtual audio driver"),
+    ("voicemeeter", "Voicemeeter virtual audio mixer"),
+    ("vb-audio", "VB-Audio Virtual Cable"),
+    ("steam streaming", "Steam Streaming virtual audio"),
+    ("camo", "Camo virtual camera/audio driver"),
+    ("nahimic", "Nahimic audio enhancement service"),
+    ("steelseries", "SteelSeries Sonar virtual audio"),
+    ("razer", "Razer THX/Synapse virtual audio"),
+    ("sonic studio", "ASUS Sonic Studio audio hook"),
+    ("droidcam", "DroidCam virtual audio driver"),
+    ("iriun", "Iriun virtual audio driver"),
+    ("krisp", "Krisp virtual audio filter"),
+]
+
+
+def _read_reg_str(key, name: str, default: str = "") -> str:
+    try:
+        val, _ = winreg.QueryValueEx(key, name)
+        return str(val)
+    except OSError:
+        return default
+
+
+def ensure_wasapi_helper() -> Path:
+    """Compile bin/WasapiHelper.exe from src/WasapiHelper.cs on first run if missing."""
+    if WASAPI_EXE.exists():
+        return WASAPI_EXE
+    if not WASAPI_SRC.exists():
+        raise FileNotFoundError(f"Missing helper source file: {WASAPI_SRC}")
+    csc = next((p for p in CSC_CANDIDATES if p.exists()), None)
+    if csc is None:
+        raise FileNotFoundError("Windows .NET Framework csc.exe compiler not found.")
+    WASAPI_EXE.parent.mkdir(parents=True, exist_ok=True)
+    proc = subprocess.run(
+        [
+            str(csc),
+            "/nologo",
+            "/target:exe",
+            "/optimize+",
+            f"/out:{WASAPI_EXE}",
+            str(WASAPI_SRC),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    if proc.returncode != 0 or not WASAPI_EXE.exists():
+        raise RuntimeError(proc.stdout.strip() or proc.stderr.strip() or "Failed to compile WasapiHelper.exe")
+    return WASAPI_EXE
+
+
+def get_wasapi_devices() -> Dict[str, Any]:
+    """Query active render/capture endpoints from native WasapiHelper.exe."""
+    try:
+        exe_path = ensure_wasapi_helper()
+    except Exception as exc:
+        return {"error": str(exc), "renderDevices": [], "captureDevices": []}
+    try:
+        proc = subprocess.run(
+            [str(exe_path), "list"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        if proc.returncode != 0:
+            return {
+                "error": proc.stderr.strip() or f"WasapiHelper exited with code {proc.returncode}",
+                "renderDevices": [],
+                "captureDevices": [],
+            }
+        return json.loads(proc.stdout.strip())
+    except Exception as exc:
+        return {"error": str(exc), "renderDevices": [], "captureDevices": []}
+
+
+def get_audio_drivers() -> List[Dict[str, str]]:
+    """Read installed Windows MEDIA class audio drivers directly from Registry."""
+    drivers: List[Dict[str, str]] = []
+    class_path = r"SYSTEM\CurrentControlSet\Control\Class\{4d36e96c-e325-11ce-bfc1-08002be10318}"
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, class_path) as root:
+            idx = 0
+            while True:
+                try:
+                    sub_name = winreg.EnumKey(root, idx)
+                    idx += 1
+                except OSError:
+                    break
+                if not sub_name.isdigit():
+                    continue
+                try:
+                    with winreg.OpenKey(root, sub_name) as sub:
+                        desc = _read_reg_str(sub, "DriverDesc")
+                        if not desc:
+                            continue
+                        drivers.append({
+                            "slot": sub_name,
+                            "name": desc,
+                            "provider": _read_reg_str(sub, "ProviderName", "Unknown"),
+                            "version": _read_reg_str(sub, "DriverVersion", "Unknown"),
+                            "date": _read_reg_str(sub, "DriverDate", "Unknown"),
+                            "inf": _read_reg_str(sub, "InfPath", ""),
+                        })
+                except OSError:
+                    continue
+    except OSError:
+        pass
+    return drivers
+
+
+def get_power_plan() -> Dict[str, str]:
+    """Read active Windows power scheme from powercfg or Registry."""
+    try:
+        proc = subprocess.run(
+            ["powercfg", "/getactivescheme"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        out = (proc.stdout or "").strip()
+        if proc.returncode == 0 and ":" in out:
+            # Example: Power Scheme GUID: 381b4222-...  (Balanced)
+            after = out.split(":", 1)[1].strip()
+            guid = after.split()[0].strip().lower()
+            name = ""
+            if "(" in after and ")" in after:
+                name = after[after.rfind("(") + 1 : after.rfind(")")].strip()
+            return {"guid": guid, "name": name or POWER_PLANS.get(guid, "Unknown")}
+    except Exception:
+        pass
+
+    path = r"SYSTEM\CurrentControlSet\Control\Power\User\PowerSchemes"
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, path) as key:
+            guid = _read_reg_str(key, "ActivePowerScheme").strip().lower()
+            name = POWER_PLANS.get(guid, "")
+            return {"guid": guid, "name": name or "Unknown"}
+    except OSError:
+        return {"guid": "", "name": "Unknown"}
+
+
+def get_audio_enhancements_status(render_device_id: str) -> Dict[str, Any]:
+    """Check FxProperties in Registry for the active render endpoint."""
+    result: Dict[str, Any] = {"checked": False, "enhancementsDisabled": None, "note": ""}
+    if not render_device_id or "}.{" not in render_device_id:
+        return result
+    guid_part = "{" + render_device_id.split("}.{", 1)[1]
+    fx_path = rf"SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Render\{guid_part}\FxProperties"
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, fx_path) as key:
+            result["checked"] = True
+            # {1da5d803-d492-4edd-8c23-e0c0ffee7f0e},5 = Disable_SysFx (1 = disabled, 0 = enabled)
+            try:
+                val, _ = winreg.QueryValueEx(key, "{1da5d803-d492-4edd-8c23-e0c0ffee7f0e},5")
+                result["enhancementsDisabled"] = bool(val == 1)
+                result["note"] = (
+                    "Audio Enhancements are OFF"
+                    if val == 1
+                    else "Audio Enhancements / APO effects are ENABLED (common cause of Realtek crackling/stutter)"
+                )
+            except OSError:
+                result["enhancementsDisabled"] = False
+                result["note"] = "Audio Enhancements appear active (default Windows state)"
+    except OSError:
+        result["note"] = "Could not inspect endpoint FX registry key"
+    return result
+
+
+def get_audio_services_and_processes() -> Dict[str, Any]:
+    """Inspect Windows Audio service, audiodg.exe, CPU, memory, and top CPU consumers."""
+    if psutil is None:
+        return {
+            "cpuPercent": 0.0,
+            "cpuCoresLogical": os.cpu_count() or 0,
+            "cpuCoresPhysical": 0,
+            "cpuFreqMhz": 0,
+            "cpuMaxFreqMhz": 0,
+            "ramUsedPercent": 0.0,
+            "ramTotalGb": 0.0,
+            "audiodg": {"running": False},
+            "services": {"Audiosrv": "unknown", "AudioEndpointBuilder": "unknown"},
+            "topProcesses": [],
+            "psutilInstalled": False,
+        }
+
+    audiodg_info = None
+    top_procs = []
+
+    try:
+        for p in psutil.process_iter(["pid", "name", "cpu_percent", "memory_info"]):
+            info = p.info
+            name = (info.get("name") or "").lower()
+            if name == "audiodg.exe":
+                mem_mb = round((info["memory_info"].rss / (1024 * 1024)), 1) if info.get("memory_info") else 0
+                audiodg_info = {
+                    "pid": info.get("pid"),
+                    "memoryMb": mem_mb,
+                    "running": True,
+                }
+    except Exception:
+        pass
+
+    cpu_percent = psutil.cpu_percent(interval=0.25)
+    vm = psutil.virtual_memory()
+    freq = psutil.cpu_freq()
+
+    try:
+        procs = []
+        for p in psutil.process_iter(["pid", "name", "cpu_percent"]):
+            try:
+                name = p.info.get("name") or ""
+                if name.lower() in ("system idle process", "idle", ""):
+                    continue
+                procs.append({
+                    "pid": p.info.get("pid"),
+                    "name": name,
+                    "cpuPercent": round(p.info.get("cpu_percent") or 0.0, 1),
+                })
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                continue
+        procs.sort(key=lambda x: x["cpuPercent"], reverse=True)
+        top_procs = procs[:6]
+    except Exception:
+        pass
+
+    services = {}
+    for svc_name in ("Audiosrv", "AudioEndpointBuilder"):
+        try:
+            svc = psutil.win_service_get(svc_name)
+            services[svc_name] = svc.status()
+        except Exception:
+            services[svc_name] = "unknown"
+
+    return {
+        "cpuPercent": round(cpu_percent, 1),
+        "cpuCoresLogical": psutil.cpu_count(logical=True) or 0,
+        "cpuCoresPhysical": psutil.cpu_count(logical=False) or 0,
+        "cpuFreqMhz": round(freq.current, 0) if freq else 0,
+        "cpuMaxFreqMhz": round(freq.max, 0) if freq else 0,
+        "ramUsedPercent": round(vm.percent, 1),
+        "ramTotalGb": round(vm.total / (1024 ** 3), 1),
+        "audiodg": audiodg_info or {"running": False},
+        "services": services,
+        "topProcesses": top_procs,
+    }
+
+
+def detect_risk_flags(
+    wasapi: Dict[str, Any],
+    drivers: List[Dict[str, str]],
+    power: Dict[str, str],
+    fx: Dict[str, Any],
+    sys_stats: Dict[str, Any],
+) -> List[Dict[str, str]]:
+    """Identify known Windows audio trouble spots on this machine."""
+    flags: List[Dict[str, str]] = []
+
+    all_names = " ".join(
+        [d.get("name", "") + " " + d.get("adapter", "") for d in wasapi.get("renderDevices", [])]
+        + [d.get("name", "") + " " + d.get("adapter", "") for d in wasapi.get("captureDevices", [])]
+        + [d.get("name", "") + " " + d.get("provider", "") for d in drivers]
+    ).lower()
+
+    if "realtek" in all_names:
+        realtek_date = ""
+        realtek_ver = ""
+        for d in drivers:
+            if "realtek" in d.get("name", "").lower():
+                realtek_date = d.get("date", "")
+                realtek_ver = d.get("version", "")
+                break
+        extra = f" (Driver v{realtek_ver}, dated {realtek_date})" if realtek_ver else ""
+        flags.append({
+            "severity": "warning" if realtek_date and any(y in realtek_date for y in ("2018", "2019", "2020", "2021", "2022")) else "info",
+            "title": f"Realtek Audio Driver Detected{extra}",
+            "detail": (
+                "Realtek audio codecs frequently cause 'puf puf' popping or stuttering when outdated drivers, "
+                "Realtek power-saving idle states, Audio Enhancements, or mismatched sample rates are active."
+            ),
+        })
+
+    seen_virtual = set()
+    for kw, label in VIRTUAL_AUDIO_KEYWORDS:
+        if kw in all_names and label not in seen_virtual:
+            seen_virtual.add(label)
+            flags.append({
+                "severity": "warning",
+                "title": f"Virtual Audio Driver Present: {label}",
+                "detail": (
+                    f"{label} installs a kernel-level audio driver. Virtual audio drivers can introduce "
+                    "DPC latency spikes or audio engine clock conflicts — test temporarily disabling it in Device Manager."
+                ),
+            })
+
+    if fx.get("checked") and fx.get("enhancementsDisabled") is False:
+        flags.append({
+            "severity": "warning",
+            "title": "Windows Audio Enhancements Enabled",
+            "detail": (
+                "Audio Processing Objects (APOs / Enhancements) add extra processing inside audiodg.exe "
+                "and are one of the #1 causes of crackling, buffering stutters, and popping on Windows."
+            ),
+        })
+
+    if "power saver" in power.get("name", "").lower():
+        flags.append({
+            "severity": "warning",
+            "title": "Power Saver Plan Active",
+            "detail": (
+                "Windows 'Power saver' aggressively throttles CPU frequencies and puts audio/USB controllers to sleep, "
+                "causing audio buffer underruns and 'puf puf' wake-up pops."
+            ),
+        })
+
+    if sys_stats.get("cpuPercent", 0) >= 80:
+        flags.append({
+            "severity": "warning",
+            "title": f"High CPU Usage ({sys_stats['cpuPercent']}%)",
+            "detail": "Sustained high CPU load can starve the Windows Audio Engine (audiodg.exe) of real-time slices.",
+        })
+
+    # Check sample rates across default render devices
+    for dev in wasapi.get("renderDevices", []):
+        if dev.get("isDefault"):
+            sr = dev.get("sampleRate", 0)
+            if sr and sr > 96000:
+                flags.append({
+                    "severity": "warning",
+                    "title": f"Very High Sample Rate ({sr} Hz)",
+                    "detail": "Sample rates above 48000 Hz increase driver buffer pressure and can cause stuttering. Try 24-bit 48000 Hz.",
+                })
+            elif sr and sr not in (44100, 48000):
+                flags.append({
+                    "severity": "info",
+                    "title": f"Non-Standard Sample Rate ({sr} Hz)",
+                    "detail": "Most videos use 48000 Hz or 44100 Hz. Setting Windows default format to 48000 Hz avoids continuous resampling.",
+                })
+
+    return flags
+
+
+def collect_full_diagnostics() -> Dict[str, Any]:
+    """Collect a complete snapshot of Windows audio devices, drivers, settings, and performance."""
+    wasapi = get_wasapi_devices()
+    drivers = get_audio_drivers()
+    power = get_power_plan()
+    fx = get_audio_enhancements_status(wasapi.get("defaultRenderId", ""))
+    sys_stats = get_audio_services_and_processes()
+    risk_flags = detect_risk_flags(wasapi, drivers, power, fx, sys_stats)
+
+    return {
+        "os": {
+            "platform": platform.platform(),
+            "release": platform.release(),
+            "version": platform.version(),
+            "machine": platform.machine(),
+            "python": sys.version.split()[0],
+        },
+        "wasapi": wasapi,
+        "drivers": drivers,
+        "powerPlan": power,
+        "audioEnhancements": fx,
+        "system": sys_stats,
+        "riskFlags": risk_flags,
+    }
+
+
+if __name__ == "__main__":
+    print(json.dumps(collect_full_diagnostics(), indent=2))

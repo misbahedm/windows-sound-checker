@@ -1,0 +1,29 @@
+# Never commit personal audio recordings or PC diagnostic reports
+recordings/
+*.wav
+*.telemetry.json
+*.report.json
+.stop_*
+
+# Compiled helper binaries (auto-compiled locally on first launch from src/WasapiHelper.cs)
+bin/
+*.exe
+*.pdb
+
+# Python artifacts & virtual environments
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+.pytest_cache/
+
+# Local secrets, environment variables, logs, and editor files
+.env
+.env.*
+*.log
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

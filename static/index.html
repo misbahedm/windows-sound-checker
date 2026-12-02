@@ -1,0 +1,226 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Windows Sound Checker — Output Stutter &amp; Pop Diagnostic</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <div class="brand-icon">SC</div>
+      <div>
+        <h1>Windows Sound Checker</h1>
+        <div class="sub" id="headerDevice">Detecting Windows audio devices...</div>
+      </div>
+    </div>
+    <div class="header-actions">
+      <button class="btn btn-sm" onclick="runWinAction('open_mmsys')">Sound Control Panel</button>
+      <button class="btn btn-sm" onclick="runWinAction('open_devmgmt')">Device Manager</button>
+      <button class="btn btn-sm" onclick="runWinAction('open_power')">Power Options</button>
+      <button class="btn btn-sm" onclick="runWinAction('open_recordings')">Recordings Folder</button>
+      <button class="btn btn-sm" onclick="loadDiagnostics()">Refresh PC Scan</button>
+    </div>
+  </header>
+
+  <main>
+    <div class="col-main">
+      <!-- Capture Studio -->
+      <section class="card">
+        <div class="card-title">
+          <span>1. Record &amp; Capture the Sound Problem</span>
+          <span class="muted">WASAPI Loopback + Packet &amp; Latency Monitor</span>
+        </div>
+
+        <div class="controls-row">
+          <div class="field">
+            <label for="renderDeviceSelect">Output Device (Loopback)</label>
+            <select id="renderDeviceSelect"></select>
+          </div>
+          <div class="field" style="max-width: 150px;">
+            <label for="durationSelect">Duration</label>
+            <select id="durationSelect">
+              <option value="8">8 seconds</option>
+              <option value="15" selected>15 seconds</option>
+              <option value="25">25 seconds</option>
+              <option value="40">40 seconds</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="labelInput">Test Note (optional)</label>
+            <input id="labelInput" type="text" placeholder="e.g. YouTube 1080p before fix" />
+          </div>
+        </div>
+
+        <div class="capture-grid">
+          <div class="capture-option">
+            <div>
+              <h3>Record Video / Speaker Output</h3>
+              <p>Play your video where the <strong>"puf puf" / buffering stutter</strong> happens, then click Start. Captures the exact Windows digital output + audio engine glitches.</p>
+            </div>
+            <button id="btnRecordLoopback" class="btn btn-primary" onclick="startRecording('loopback', 0)">
+              Record Output Audio
+            </button>
+          </div>
+
+          <div class="capture-option">
+            <div>
+              <h3>Built-In Clean Tone Test (8s)</h3>
+              <p>Plays a pure 440 Hz tone and records it back. Instantly separates a <strong>Windows/driver problem</strong> from a <strong>browser/video player problem</strong>.</p>
+            </div>
+            <button id="btnRecordTone" class="btn btn-tone" onclick="startRecording('loopback', 440, 8)">
+              Run 8s Clean Tone Test
+            </button>
+          </div>
+
+          <div class="capture-option">
+            <div>
+              <h3>Record Physical Speaker (Mic)</h3>
+              <p>If digital output looks clean but you still hear pops out of your speaker, hold your mic near the speaker and capture what physically comes out.</p>
+            </div>
+            <button id="btnRecordMic" class="btn" onclick="startRecording('mic', 0)">
+              Record Microphone
+            </button>
+          </div>
+        </div>
+
+        <div id="recordingBanner" class="recording-banner">
+          <div style="flex: 1;">
+            <div>
+              <span class="pulse-dot"></span>
+              <strong id="recStatusTitle">Recording audio output...</strong>
+              <span class="muted" id="recStatusSub" style="margin-left: 8px;"></span>
+            </div>
+            <div class="progress-track">
+              <div id="recProgressFill" class="progress-fill"></div>
+            </div>
+          </div>
+          <button id="btnStopRec" class="btn btn-danger" onclick="stopRecording()">Stop &amp; Analyze Now</button>
+        </div>
+      </section>
+
+      <!-- Analysis Result Section -->
+      <section class="card" id="analysisEmpty">
+        <div class="card-title"><span>2. Sound Analysis &amp; Diagnosis</span></div>
+        <p class="muted" style="margin: 0;">
+          Start a recording above (or pick a previous recording on the right) to inspect the waveform,
+          hear the captured output, see exact timestamps of every dropout / "puf" pop / WASAPI packet stall,
+          and get a tailored Windows fix checklist.
+        </p>
+      </section>
+
+      <section class="card" id="analysisSection" style="display: none;">
+        <div class="card-title">
+          <span id="reportTitle">Recording Analysis</span>
+          <span class="muted" id="reportMeta"></span>
+        </div>
+
+        <!-- Diagnosis Banner -->
+        <div id="diagBanner" class="diag-banner"></div>
+
+        <!-- Listening confirmation -->
+        <div class="feedback-box">
+          <div class="feedback-q">
+            <span>Did you hear <strong>"puf puf" / stutter</strong> live?</span>
+            <button id="fbLiveYes" class="btn btn-sm" onclick="submitFeedback('live', 'yes')">Yes</button>
+            <button id="fbLiveNo" class="btn btn-sm" onclick="submitFeedback('live', 'no')">No</button>
+          </div>
+          <div class="feedback-q">
+            <span>Can you hear it in the <strong>recorded WAV</strong> below?</span>
+            <button id="fbRecYes" class="btn btn-sm" onclick="submitFeedback('rec', 'yes')">Yes</button>
+            <button id="fbRecNo" class="btn btn-sm" onclick="submitFeedback('rec', 'no')">No</button>
+          </div>
+        </div>
+
+        <!-- Metrics Strip -->
+        <div class="metrics-grid" id="metricsGrid"></div>
+
+        <!-- Interactive Waveform & Playback -->
+        <div class="wave-wrap">
+          <div class="wave-toolbar">
+            <div class="legend">
+              <span><i class="dot" style="background:#38bdf8;"></i>Waveform</span>
+              <span><i class="dot" style="background:#ef4444;"></i>Dropout / Gap</span>
+              <span><i class="dot" style="background:#f97316;"></i>Puf / Click</span>
+              <span><i class="dot" style="background:#a855f7;"></i>WASAPI Stall</span>
+              <span><i class="dot" style="background:#facc15;"></i>OS Latency Spike</span>
+            </div>
+            <div style="display:flex; align-items:center; gap:8px;">
+              <span class="muted">Zoom:</span>
+              <button class="btn btn-sm" onclick="setZoom(1)">1x</button>
+              <button class="btn btn-sm" onclick="setZoom(2)">2x</button>
+              <button class="btn btn-sm" onclick="setZoom(4)">4x</button>
+              <button class="btn btn-sm" onclick="setZoom(8)">8x</button>
+            </div>
+          </div>
+          <div class="wave-scroll" id="waveScroll">
+            <canvas id="waveCanvas" width="900" height="170"></canvas>
+          </div>
+          <audio id="audioPlayer" controls preload="auto"></audio>
+        </div>
+
+        <!-- Detected Events Table -->
+        <div class="card-title" style="margin-top: 14px;">
+          <span>Detected Glitches &amp; Timing Stalls</span>
+          <span class="muted">Click "Play" on any row to hear right before that glitch</span>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Time</th>
+                <th>Type</th>
+                <th>Duration / Stall</th>
+                <th>Details</th>
+                <th>Listen</th>
+              </tr>
+            </thead>
+            <tbody id="eventsBody"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- Tailored Fix Plan -->
+      <section class="card" id="fixesSection" style="display: none;">
+        <div class="card-title">
+          <span>3. Recommended Fix Steps (Tailored to Your PC)</span>
+          <span class="muted">Test again after each fix to verify improvement</span>
+        </div>
+        <div id="fixesContainer"></div>
+      </section>
+    </div>
+
+    <!-- Right Sidebar -->
+    <aside class="col-side">
+      <section class="card">
+        <div class="card-title">
+          <span>PC Audio Risk Scan</span>
+          <span class="badge badge-blue" id="riskCountBadge">...</span>
+        </div>
+        <div id="riskFlagsContainer" class="muted">Scanning Windows audio configuration...</div>
+      </section>
+
+      <section class="card">
+        <div class="card-title">
+          <span>Saved Recordings</span>
+          <span class="muted" id="recCountLabel">0</span>
+        </div>
+        <div id="recordingsList" class="muted">No recordings yet.</div>
+      </section>
+
+      <section class="card">
+        <div class="card-title"><span>System Audio Details</span></div>
+        <div id="sysSummary" class="kv-list"></div>
+        <details style="margin-top: 12px;">
+          <summary style="cursor:pointer; font-size:13px; color:#93c5fd;">Installed Audio Drivers (<span id="driverCount">0</span>)</summary>
+          <div id="driversList" style="margin-top:8px; font-size:12px;"></div>
+        </details>
+      </section>
+    </aside>
+  </main>
+
+  <div id="toast" class="toast"></div>
+  <script src="/static/app.js"></script>
+</body>
+</html>
