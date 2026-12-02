@@ -52,7 +52,7 @@ When Windows audio stutters or pops during video playback, it is usually hard to
 ## Quick Start
 
 ### Option A — Standalone App (`.exe`, No Python Needed)
-1. Download **`WindowsSoundChecker.exe`** from the repository's **Releases** page.
+1. Download **`WindowsSoundChecker.exe`** from the [Releases page](https://github.com/misbahedm/windows-sound-checker/releases).
 2. Double-click **`WindowsSoundChecker.exe`** — it starts a compact control window and opens the Sound Checker dashboard automatically in your browser.
 3. Close the control window (or click **Stop & Exit**) when finished. Recordings are saved locally in a `recordings/` folder next to the `.exe`.
 
@@ -61,7 +61,7 @@ When Windows audio stutters or pops during video playback, it is usually hard to
 ### Option B — Run Directly From Source (Python 3.8+)
 1. **Download or clone this repository:**
    ```bash
-   git clone <your-repo-url>
+   git clone https://github.com/misbahedm/windows-sound-checker.git
    cd windows-sound-checker
    ```
    *(Or click **Code → Download ZIP** on GitHub and extract the folder.)*
