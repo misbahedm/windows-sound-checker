@@ -5,10 +5,13 @@ recordings/
 *.report.json
 .stop_*
 
-# Compiled helper binaries (auto-compiled locally on first launch from src/WasapiHelper.cs)
+# Compiled helper & standalone EXE build artifacts
 bin/
+build/
+dist/
 *.exe
 *.pdb
+*.spec
 
 # Python artifacts & virtual environments
 __pycache__/

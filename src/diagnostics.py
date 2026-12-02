@@ -15,7 +15,34 @@ except ImportError:
     psutil = None
 
 
-BASE_DIR = Path(__file__).resolve().parent.parent
+def get_resource_base_dir() -> Path:
+    """Return bundled resource root when running as a PyInstaller EXE, else repo root."""
+    if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
+        return Path(sys._MEIPASS)
+    return Path(__file__).resolve().parent.parent
+
+
+def get_writable_data_dir() -> Path:
+    """Return writable directory for recordings (next to EXE or LocalAppData fallback)."""
+    if getattr(sys, "frozen", False):
+        candidate = Path(sys.executable).resolve().parent / "recordings"
+        try:
+            candidate.mkdir(parents=True, exist_ok=True)
+            probe = candidate / ".write_test"
+            probe.write_text("ok", encoding="utf-8")
+            probe.unlink()
+            return candidate
+        except OSError:
+            local_app = Path(os.environ.get("LOCALAPPDATA", str(Path.home())))
+            fallback = local_app / "WindowsSoundChecker" / "recordings"
+            fallback.mkdir(parents=True, exist_ok=True)
+            return fallback
+    rec_dir = Path(__file__).resolve().parent.parent / "recordings"
+    rec_dir.mkdir(parents=True, exist_ok=True)
+    return rec_dir
+
+
+BASE_DIR = get_resource_base_dir()
 WASAPI_SRC = BASE_DIR / "src" / "WasapiHelper.cs"
 WASAPI_EXE = BASE_DIR / "bin" / "WasapiHelper.exe"
 

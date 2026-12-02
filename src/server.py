@@ -18,17 +18,17 @@ from typing import Any, Dict, Optional
 from urllib.parse import urlparse
 
 SRC_DIR = Path(__file__).resolve().parent
-BASE_DIR = SRC_DIR.parent
-STATIC_DIR = BASE_DIR / "static"
-RECORDINGS_DIR = BASE_DIR / "recordings"
-WASAPI_EXE = BASE_DIR / "bin" / "WasapiHelper.exe"
-
-sys.path.insert(0, str(SRC_DIR))
+if str(SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(SRC_DIR))
 import analyzer  # noqa: E402
 import diagnostics  # noqa: E402
 
+BASE_DIR = diagnostics.get_resource_base_dir()
+STATIC_DIR = BASE_DIR / "static"
+RECORDINGS_DIR = diagnostics.get_writable_data_dir()
+WASAPI_EXE = BASE_DIR / "bin" / "WasapiHelper.exe"
 
-RECORDINGS_DIR.mkdir(parents=True, exist_ok=True)
+
 SAFE_ID_RE = re.compile(r"^[a-zA-Z0-9_\-]+$")
 
 
@@ -420,6 +420,18 @@ class SoundCheckerHandler(BaseHTTPRequestHandler):
         self.send_error(HTTPStatus.NOT_FOUND)
 
 
+def create_server(host: str = "127.0.0.1", preferred_port: int = 8765) -> tuple:
+    """Bind ThreadingHTTPServer to preferred_port, falling back to the next free local port."""
+    for port in list(range(preferred_port, preferred_port + 20)) + [0]:
+        try:
+            srv = ThreadingHTTPServer((host, port), SoundCheckerHandler)
+            actual_port = srv.server_address[1]
+            return srv, actual_port
+        except OSError:
+            continue
+    raise OSError(f"Could not bind local server on {host} near port {preferred_port}")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Windows Sound Checker Web Dashboard")
     parser.add_argument("--host", default="127.0.0.1")
@@ -427,8 +439,8 @@ def main() -> None:
     parser.add_argument("--no-browser", action="store_true")
     args = parser.parse_args()
 
-    server = ThreadingHTTPServer((args.host, args.port), SoundCheckerHandler)
-    url = f"http://{args.host}:{args.port}"
+    srv, actual_port = create_server(args.host, args.port)
+    url = f"http://{args.host}:{actual_port}"
     print(f"Sound Checker running at {url}")
     print("Press Ctrl+C to stop.")
 
@@ -436,11 +448,11 @@ def main() -> None:
         threading.Timer(0.6, lambda: webbrowser.open(url)).start()
 
     try:
-        server.serve_forever()
+        srv.serve_forever()
     except KeyboardInterrupt:
         print("\nStopping Sound Checker...")
     finally:
-        server.server_close()
+        srv.server_close()
 
 
 if __name__ == "__main__":

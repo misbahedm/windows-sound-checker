@@ -51,6 +51,14 @@ When Windows audio stutters or pops during video playback, it is usually hard to
 
 ## Quick Start
 
+### Option A — Standalone App (`.exe`, No Python Needed)
+1. Download **`WindowsSoundChecker.exe`** from the repository's **Releases** page.
+2. Double-click **`WindowsSoundChecker.exe`** — it starts a compact control window and opens the Sound Checker dashboard automatically in your browser.
+3. Close the control window (or click **Stop & Exit**) when finished. Recordings are saved locally in a `recordings/` folder next to the `.exe`.
+
+*(Note: Because it is a free, unsigned open-source `.exe`, Windows SmartScreen may show "Windows protected your PC" on first run — click **More info → Run anyway**, or build the `.exe` yourself from source below.)*
+
+### Option B — Run Directly From Source (Python 3.8+)
 1. **Download or clone this repository:**
    ```bash
    git clone <your-repo-url>
@@ -65,6 +73,14 @@ When Windows audio stutters or pops during video playback, it is usually hard to
      python src/server.py
      ```
    On first run, the app automatically compiles `bin/WasapiHelper.exe` from `src/WasapiHelper.cs` (takes ~1 second) and opens your browser to **`http://127.0.0.1:8765`**.
+
+### Build Your Own `WindowsSoundChecker.exe`
+```bash
+pip install pyinstaller psutil
+python build_exe.py
+```
+*(Or double-click **`Build Exe.bat`**.)* The single-file executable is created at `dist/WindowsSoundChecker.exe`.  
+This repository also includes a GitHub Actions workflow (`.github/workflows/build-release.yml`) that builds `WindowsSoundChecker.exe` cleanly in GitHub's cloud Windows runner whenever you push a version tag (e.g., `git tag v1.0.0 && git push origin v1.0.0`).
 
 ---
 
