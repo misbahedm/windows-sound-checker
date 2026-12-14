@@ -90,10 +90,27 @@ function renderDiagnostics(diag) {
   const sys = diag.system || {};
   const power = diag.powerPlan || {};
   const fx = diag.audioEnhancements || {};
+  const pciMsi = diag.pciAudioMsi || [];
+  const legacyMsiCount = pciMsi.filter((c) => c.msiSupported === 0).length;
+  const msiText = !pciMsi.length
+    ? "Not detected"
+    : legacyMsiCount > 0
+    ? `<span style="color:#f59e0b; font-weight:700;">OFF / Legacy IRQ (${legacyMsiCount} of ${pciMsi.length})</span>`
+    : `<span style="color:#10b981; font-weight:700;">ON (${pciMsi.length} controller${pciMsi.length > 1 ? "s" : ""})</span>`;
+  const codecPower = diag.codecPower || [];
+  const sleepyCount = codecPower.filter((c) => c.aggressiveSleep).length;
+  const codecSleepText = !codecPower.length
+    ? "N/A"
+    : sleepyCount > 0
+    ? `<span style="color:#f59e0b; font-weight:700;">D3 Sleep ON (${sleepyCount})</span>`
+    : `<span style="color:#10b981;">Disabled / Normal</span>`;
+
   document.getElementById("sysSummary").innerHTML = `
     <div class="k">Windows</div><div>${escapeHtml((diag.os && diag.os.platform) || "")}</div>
     <div class="k">Power Plan</div><div>${escapeHtml(power.name || "Unknown")}</div>
     <div class="k">Enhancements</div><div>${escapeHtml(fx.note || "Unknown")}</div>
+    <div class="k">PCI Audio MSI</div><div>${msiText}</div>
+    <div class="k">Codec Sleep</div><div>${codecSleepText}</div>
     <div class="k">CPU / RAM</div><div>${sys.cpuPercent ?? 0}% CPU (${sys.cpuCoresLogical ?? 0} threads) • ${sys.ramUsedPercent ?? 0}% of ${sys.ramTotalGb ?? 0} GB</div>
   `;
 

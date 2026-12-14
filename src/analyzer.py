@@ -448,6 +448,9 @@ def build_diagnosis(
     risk_flags = diagnostics.get("riskFlags", [])
     has_realtek = any("realtek" in (f.get("title", "")).lower() for f in risk_flags) or "realtek" in (telemetry.get("deviceName", "")).lower()
     virtual_drivers = [f["title"].replace("Virtual Audio Driver Present: ", "") for f in risk_flags if "Virtual Audio Driver" in f.get("title", "")]
+    legacy_msi_controllers = [c for c in diagnostics.get("pciAudioMsi", []) if c.get("msiSupported") == 0]
+    has_legacy_msi = bool(legacy_msi_controllers) or any("msi interrupt mode off" in (f.get("title", "")).lower() for f in risk_flags)
+    has_codec_sleep = any(c.get("aggressiveSleep") for c in diagnostics.get("codecPower", [])) or any("aggressive idle sleep" in (f.get("title", "")).lower() for f in risk_flags)
     fx_enabled = diagnostics.get("audioEnhancements", {}).get("enhancementsDisabled") is False
     power_name = diagnostics.get("powerPlan", {}).get("name", "")
 
@@ -476,6 +479,11 @@ def build_diagnosis(
         evidence.append(f"Glitches repeated rhythmically roughly every {cad['intervalMs']} ms — strong sign of a periodic driver/power/DPC poll.")
     if has_realtek:
         evidence.append("Output runs through Realtek High Definition Audio.")
+    if has_legacy_msi:
+        ctrl_names = ", ".join(c["name"] for c in legacy_msi_controllers[:2]) if legacy_msi_controllers else "High Definition Audio Controller"
+        evidence.append(f"PCI Audio Controller has Message Signaled Interrupts OFF (MSISupported = 0, legacy IRQ): {ctrl_names}.")
+    if has_codec_sleep:
+        evidence.append("Audio codec driver has aggressive D3 idle power-saving sleep enabled (IdlePowerState = 03).")
     if virtual_drivers:
         evidence.append(f"Virtual audio drivers installed: {', '.join(virtual_drivers)}.")
 
@@ -564,6 +572,22 @@ def build_diagnosis(
             ],
             "action": "run_tone_test",
             "actionLabel": "Run 8s Clean Tone Test",
+        })
+
+    # PCI Message Signaled Interrupts (MSI mode) fix — works on ALL motherboard brands!
+    if has_legacy_msi:
+        ctrl_names = ", ".join(c["name"] for c in legacy_msi_controllers[:2]) if legacy_msi_controllers else "High Definition Audio Controller"
+        fixes.append({
+            "priority": "Fix #1 (High Impact)",
+            "title": f"Enable Message Signaled Interrupts (MSI Mode) on {ctrl_names}",
+            "why": "MSI (Message Signaled Interrupts — a standard Windows PCIe feature for ALL motherboard brands, not the MSI brand) is OFF (MSISupported = 0). Legacy shared IRQs cause audio DMA stalls, 'puf puf' pops, and WASAPI DATA_DISCONTINUITY errors.",
+            "steps": [
+                "Back up your Registry first, or use the open-community 'MSI Utility v3' tool (Run as Administrator).",
+                "Locate every 'High Definition Audio Controller' entry and enable MSI mode (sets MSISupported = 1 in PCI Device Parameters\\Interrupt Management\\MessageSignaledInterruptProperties).",
+                "Click Apply, RESTART your PC, and run another 8s Clean Tone Test in Sound Checker.",
+            ],
+            "action": "open_devmgmt",
+            "actionLabel": "Open Device Manager",
         })
 
     # Realtek-specific fixes (very high relevance for "puf puf" sound!)

@@ -70,7 +70,7 @@ flowchart TD
   - Zoomable waveform (`1x`–`8x`) with color-coded glitch markers
   - Built-in WAV playback with one-click **Jump to Glitch** buttons
   - Listening confirmation ("Heard live?" vs. "Heard in recorded WAV?") that automatically refines the diagnosis
-  - Local PC audio risk scan (installed audio drivers, virtual audio drivers, sample rate, audio enhancements, power plan)
+  - Local PC audio risk scan (installed audio drivers, **PCI Audio Controller MSI Interrupt Mode (`MSISupported`)**, **codec D3 idle power-saving sleep**, virtual audio drivers, sample rate, audio enhancements, power plan)
   - Saved recording history (`recordings/`) so you can compare **Before Fix** vs. **After Fix**
 
 ---

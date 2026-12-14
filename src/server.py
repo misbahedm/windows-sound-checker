@@ -174,6 +174,8 @@ class RecordingManager:
             report["diagnosticsSnapshot"] = {
                 "powerPlan": diag_snapshot.get("powerPlan"),
                 "audioEnhancements": diag_snapshot.get("audioEnhancements"),
+                "pciAudioMsi": diag_snapshot.get("pciAudioMsi"),
+                "codecPower": diag_snapshot.get("codecPower"),
                 "riskFlags": diag_snapshot.get("riskFlags"),
             }
 

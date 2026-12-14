@@ -310,15 +310,157 @@ def get_audio_services_and_processes() -> Dict[str, Any]:
     }
 
 
+def get_audio_controller_msi_status() -> List[Dict[str, Any]]:
+    """Inspect PCI High Definition Audio Controllers for Message Signaled Interrupts (MSISupported)."""
+    controllers: List[Dict[str, Any]] = []
+    pci_root = r"SYSTEM\CurrentControlSet\Enum\PCI"
+    vendor_names = {
+        "VEN_8086": "Intel",
+        "VEN_10DE": "NVIDIA",
+        "VEN_1002": "AMD",
+        "VEN_1022": "AMD",
+        "VEN_10EC": "Realtek",
+    }
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, pci_root) as root:
+            i = 0
+            while True:
+                try:
+                    dev_id = winreg.EnumKey(root, i)
+                    i += 1
+                except OSError:
+                    break
+                try:
+                    with winreg.OpenKey(root, dev_id) as dk:
+                        j = 0
+                        while True:
+                            try:
+                                inst = winreg.EnumKey(dk, j)
+                                j += 1
+                            except OSError:
+                                break
+                            try:
+                                with winreg.OpenKey(dk, inst) as ik:
+                                    desc = _read_reg_str(ik, "DeviceDesc")
+                                    svc = _read_reg_str(ik, "Service")
+                                    if "hdaud" not in (svc + " " + desc).lower() and "audio controller" not in desc.lower():
+                                        continue
+                                    msi_val = None
+                                    try:
+                                        with winreg.OpenKey(
+                                            ik,
+                                            r"Device Parameters\Interrupt Management\MessageSignaledInterruptProperties",
+                                        ) as mk:
+                                            v, _ = winreg.QueryValueEx(mk, "MSISupported")
+                                            msi_val = int(v)
+                                    except OSError:
+                                        pass
+                                    clean_desc = desc.split(";")[-1].strip() if ";" in desc else desc
+                                    ven_prefix = next((name for code, name in vendor_names.items() if code in dev_id.upper()), "")
+                                    label = f"{ven_prefix} {clean_desc}".strip() if ven_prefix and ven_prefix.lower() not in clean_desc.lower() else (clean_desc or dev_id)
+                                    controllers.append({
+                                        "name": label,
+                                        "service": svc,
+                                        "msiSupported": msi_val,
+                                        "mode": "MSI (Enabled)" if msi_val == 1 else ("Legacy IRQ (MSI OFF)" if msi_val == 0 else "Unknown"),
+                                    })
+                            except OSError:
+                                continue
+                except OSError:
+                    continue
+    except OSError:
+        pass
+    return controllers
+
+
+def get_codec_power_settings() -> List[Dict[str, Any]]:
+    """Inspect Realtek / HDAudio driver PowerSettings subkeys for aggressive D3 idle sleep."""
+    findings: List[Dict[str, Any]] = []
+    class_path = r"SYSTEM\CurrentControlSet\Control\Class\{4d36e96c-e325-11ce-bfc1-08002be10318}"
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, class_path) as root:
+            idx = 0
+            while True:
+                try:
+                    sub_name = winreg.EnumKey(root, idx)
+                    idx += 1
+                except OSError:
+                    break
+                if not sub_name.isdigit():
+                    continue
+                try:
+                    with winreg.OpenKey(root, sub_name) as sub:
+                        desc = _read_reg_str(sub, "DriverDesc")
+                        try:
+                            with winreg.OpenKey(sub, "PowerSettings") as pk:
+                                idle_state_raw, _ = winreg.QueryValueEx(pk, "IdlePowerState")
+                                cons_raw, _ = winreg.QueryValueEx(pk, "ConservationIdleTime")
+                                idle_hex = idle_state_raw.hex() if isinstance(idle_state_raw, (bytes, bytearray)) else str(idle_state_raw)
+                                cons_hex = cons_raw.hex() if isinstance(cons_raw, (bytes, bytearray)) else str(cons_raw)
+                                aggressive_sleep = (idle_hex.startswith("03") or idle_hex == "3") and not cons_hex.startswith("ff")
+                                findings.append({
+                                    "driver": desc or f"Audio Slot {sub_name}",
+                                    "idlePowerState": idle_hex,
+                                    "conservationIdleTime": cons_hex,
+                                    "aggressiveSleep": aggressive_sleep,
+                                })
+                        except OSError:
+                            continue
+                except OSError:
+                    continue
+    except OSError:
+        pass
+    return findings
+
+
 def detect_risk_flags(
     wasapi: Dict[str, Any],
     drivers: List[Dict[str, str]],
     power: Dict[str, str],
     fx: Dict[str, Any],
     sys_stats: Dict[str, Any],
+    pci_audio_msi: List[Dict[str, Any]] = None,
+    codec_power: List[Dict[str, Any]] = None,
 ) -> List[Dict[str, str]]:
     """Identify known Windows audio trouble spots on this machine."""
     flags: List[Dict[str, str]] = []
+    pci_audio_msi = pci_audio_msi or []
+    codec_power = codec_power or []
+
+    legacy_irq_controllers = [c for c in pci_audio_msi if c.get("msiSupported") == 0]
+    if legacy_irq_controllers:
+        names = ", ".join(c["name"] for c in legacy_irq_controllers[:3])
+        flags.append({
+            "severity": "warning",
+            "title": f"Audio Controller Using Legacy IRQ (MSI Interrupt Mode OFF): {names}",
+            "detail": (
+                "Message Signaled Interrupts (MSI — a standard Windows PCIe interrupt feature for all motherboard brands, "
+                "not the MSI brand) is OFF (MSISupported = 0) on your High Definition Audio Controller. "
+                "Legacy shared IRQs are a major cause of audio stuttering, 'puf puf' pops, and WASAPI DATA_DISCONTINUITY errors."
+            ),
+        })
+
+    active_render_text = " ".join(
+        (d.get("name", "") + " " + d.get("adapter", "")) for d in wasapi.get("renderDevices", [])
+    ).lower()
+    sleepy_codecs = [
+        c for c in codec_power
+        if c.get("aggressiveSleep")
+        and (
+            not active_render_text
+            or any(tok in active_render_text for tok in c.get("driver", "").lower().split() if len(tok) >= 4 and tok not in ("high", "definition", "audio", "device"))
+        )
+    ]
+    if sleepy_codecs:
+        names = ", ".join(c["driver"] for c in sleepy_codecs[:2])
+        flags.append({
+            "severity": "warning",
+            "title": f"Audio Codec Aggressive Idle Sleep Enabled ({names})",
+            "detail": (
+                "Your audio codec driver is configured to drop into D3 power-off sleep on idle "
+                "(IdlePowerState = 03). Codec sleep/wake transitions frequently cause audible 'puf puf' popping."
+            ),
+        })
 
     all_names = " ".join(
         [d.get("name", "") + " " + d.get("adapter", "") for d in wasapi.get("renderDevices", [])]
@@ -411,7 +553,9 @@ def collect_full_diagnostics() -> Dict[str, Any]:
     power = get_power_plan()
     fx = get_audio_enhancements_status(wasapi.get("defaultRenderId", ""))
     sys_stats = get_audio_services_and_processes()
-    risk_flags = detect_risk_flags(wasapi, drivers, power, fx, sys_stats)
+    pci_audio_msi = get_audio_controller_msi_status()
+    codec_power = get_codec_power_settings()
+    risk_flags = detect_risk_flags(wasapi, drivers, power, fx, sys_stats, pci_audio_msi, codec_power)
 
     return {
         "os": {
@@ -425,6 +569,8 @@ def collect_full_diagnostics() -> Dict[str, Any]:
         "drivers": drivers,
         "powerPlan": power,
         "audioEnhancements": fx,
+        "pciAudioMsi": pci_audio_msi,
+        "codecPower": codec_power,
         "system": sys_stats,
         "riskFlags": risk_flags,
     }

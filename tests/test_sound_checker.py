@@ -70,6 +70,20 @@ def test_dsp_analyzer_synthetic() -> None:
         )
         assert rep_hw["status"] == "hardware_suspect", rep_hw
 
+        # 1c. PCI Audio Controller with MSISupported = 0 triggers MSI fix recommendation
+        rep_msi = analyzer.build_diagnosis(
+            rep_clean["summary"],
+            {"mode": "loopback", "toneHz": 440.0, "deviceName": "Speakers", "defaultPeriodMs": 10.0},
+            {
+                "pciAudioMsi": [{"name": "Intel High Definition Audio Controller", "msiSupported": 0}],
+                "codecPower": [{"driver": "Realtek Audio", "aggressiveSleep": True}],
+                "riskFlags": [],
+            },
+            {},
+        )
+        assert any("Message Signaled Interrupts" in fx["title"] for fx in rep_msi["fixes"]), rep_msi["fixes"]
+        assert any("MSISupported = 0" in ev for ev in rep_msi["evidence"]), rep_msi["evidence"]
+
         # 2. Glitched audio: 25ms dropout at 1.0s + hard click at 1.8s + DC puf-thump at 2.4s
         glitched = list(clean)
         for i in range(int(1.00 * sr), int(1.025 * sr)):
