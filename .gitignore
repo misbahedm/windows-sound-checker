@@ -1,5 +1,7 @@
-# Never commit personal audio recordings or PC diagnostic reports
+# Never commit personal audio recordings, notes, local fix scripts, or PC diagnostic reports
 recordings/
+local_fixes/
+MEMORY.md
 *.wav
 *.telemetry.json
 *.report.json
