@@ -42,6 +42,88 @@ async function loadDiagnostics() {
   } catch (err) {
     showToast("Failed to load PC diagnostics: " + err.message);
   }
+  loadAutoFixStatus();
+}
+
+async function loadAutoFixStatus() {
+  try {
+    const st = await apiJson("/api/autofix/status");
+    renderAutoFixStatus(st);
+  } catch (err) {
+    // Ignore if unavailable
+  }
+}
+
+function renderAutoFixStatus(st) {
+  const badge = document.getElementById("autofixBadge");
+  if (!badge) return;
+  if (st.allOn) {
+    badge.className = "badge badge-green";
+    badge.textContent = "ALL ON";
+  } else {
+    badge.className = "badge badge-amber";
+    badge.textContent = "FIX READY";
+  }
+  const setPill = (id, ok, onText, offText) => {
+    const el = document.getElementById(id);
+    if (!el) return;
+    el.textContent = ok ? onText : offText;
+    el.style.color = ok ? "#10b981" : "#f59e0b";
+    el.style.fontWeight = "700";
+  };
+  setPill("afDpcStat", st.dpcPower && st.dpcPower.ok, "ON", "OFF");
+  setPill("afMsiStat", st.pciMsi && st.pciMsi.ok, "ON", "Legacy IRQ");
+  setPill("afCodecStat", st.codecSleep && st.codecSleep.ok, "Clean", "D3 Sleep");
+  setPill("afFxStat", st.audioFx && st.audioFx.ok, "OFF", "Enabled");
+  setPill("afMpoStat", st.mpo && st.mpo.ok, "OFF", "Default");
+}
+
+async function runAutoFix(action) {
+  const btnApply = document.getElementById("btnAutoFixApply");
+  const btnRestore = document.getElementById("btnAutoFixRestore");
+  const logEl = document.getElementById("autofixLog");
+  if (btnApply) btnApply.disabled = true;
+  if (btnRestore) btnRestore.disabled = true;
+  if (logEl) {
+    logEl.style.display = "block";
+    logEl.textContent =
+      action === "apply"
+        ? "Requesting Administrator approval (UAC) & applying audio fixes..."
+        : "Requesting Administrator approval (UAC) & restoring defaults...";
+  }
+
+  try {
+    const endpoint = action === "restore" ? "/api/autofix/restore" : "/api/autofix/apply";
+    const payload =
+      action === "apply"
+        ? {
+            dpcPower: document.getElementById("afDpc").checked,
+            pciMsi: document.getElementById("afMsi").checked,
+            codecSleep: document.getElementById("afCodec").checked,
+            audioFx: document.getElementById("afFx").checked,
+            mpo: document.getElementById("afMpo").checked,
+          }
+        : {};
+    const res = await apiJson(endpoint, { method: "POST", body: JSON.stringify(payload) });
+    if (res.status) renderAutoFixStatus(res.status);
+    if (logEl) {
+      const lines = (res.logs || []).slice();
+      if (res.rebootRecommended) {
+        lines.push(">> Restart your PC to finish applying Registry changes (MSI / MPO).");
+      } else {
+        lines.push(">> Active immediately! Run an 8s Clean Tone or Video test now.");
+      }
+      logEl.textContent = lines.join("\n");
+    }
+    showToast(action === "apply" ? "Auto-Fix applied! Re-scanning PC..." : "Defaults restored!");
+    loadDiagnostics();
+  } catch (err) {
+    if (logEl) logEl.textContent = "Auto-Fix did not complete:\n" + err.message;
+    showToast("Auto-Fix: " + err.message);
+  } finally {
+    if (btnApply) btnApply.disabled = false;
+    if (btnRestore) btnRestore.disabled = false;
+  }
 }
 
 function renderDiagnostics(diag) {
@@ -105,12 +187,19 @@ function renderDiagnostics(diag) {
     ? `<span style="color:#f59e0b; font-weight:700;">D3 Sleep ON (${sleepyCount})</span>`
     : `<span style="color:#10b981;">Disabled / Normal</span>`;
 
+  const extra = diag.extraRisks || {};
+  const vbsText =
+    extra.hvciEnabled || extra.vbsEnabled
+      ? `<span style="color:#93c5fd;">Configured (Opt-in BIOS/Security check)</span>`
+      : `<span style="color:#10b981;">Off</span>`;
+
   document.getElementById("sysSummary").innerHTML = `
     <div class="k">Windows</div><div>${escapeHtml((diag.os && diag.os.platform) || "")}</div>
     <div class="k">Power Plan</div><div>${escapeHtml(power.name || "Unknown")}</div>
     <div class="k">Enhancements</div><div>${escapeHtml(fx.note || "Unknown")}</div>
     <div class="k">PCI Audio MSI</div><div>${msiText}</div>
     <div class="k">Codec Sleep</div><div>${codecSleepText}</div>
+    <div class="k">VBS / HVCI</div><div>${vbsText}</div>
     <div class="k">CPU / RAM</div><div>${sys.cpuPercent ?? 0}% CPU (${sys.cpuCoresLogical ?? 0} threads) • ${sys.ramUsedPercent ?? 0}% of ${sys.ramTotalGb ?? 0} GB</div>
   `;
 
@@ -199,12 +288,13 @@ async function deleteRecording(ev, recId) {
 }
 
 function setButtonsBusy(busy) {
-  document.getElementById("btnRecordLoopback").disabled = busy;
-  document.getElementById("btnRecordTone").disabled = busy;
-  document.getElementById("btnRecordMic").disabled = busy;
+  ["btnRecordLoopback", "btnRecordTone", "btnRecordSweep", "btnRecordWakeup", "btnRecordMic"].forEach((id) => {
+    const el = document.getElementById(id);
+    if (el) el.disabled = busy;
+  });
 }
 
-async function startRecording(mode, toneHz = 0, overrideDuration = null) {
+async function startRecording(mode, toneHz = 0, overrideDuration = null, testPattern = "none") {
   const durationSec = overrideDuration || parseFloat(document.getElementById("durationSelect").value || "15");
   const deviceId = mode === "loopback" ? document.getElementById("renderDeviceSelect").value : "";
   const label = document.getElementById("labelInput").value.trim();
@@ -213,15 +303,19 @@ async function startRecording(mode, toneHz = 0, overrideDuration = null) {
     setButtonsBusy(true);
     await apiJson("/api/record/start", {
       method: "POST",
-      body: JSON.stringify({ mode, deviceId, durationSec, toneHz, label }),
+      body: JSON.stringify({ mode, deviceId, durationSec, toneHz, label, testPattern }),
     });
     document.getElementById("recordingBanner").classList.add("active");
+    const statusMap = {
+      sweep: "Playing & recording 180–1800 Hz frequency sweep...",
+      wakeup: "Running Wake-Up 'Puf-Puf' Pop Test (alternating tone & silence)...",
+      tone: `Playing & recording clean ${toneHz || 440} Hz test tone...`,
+    };
     document.getElementById("recStatusTitle").textContent =
-      toneHz > 0
-        ? `Playing & recording clean ${toneHz} Hz test tone...`
-        : mode === "loopback"
+      statusMap[testPattern] ||
+      (mode === "loopback"
         ? "Recording Windows audio output — play your video now!"
-        : "Recording microphone input...";
+        : "Recording microphone input...");
     pollRecordingStatus();
   } catch (err) {
     setButtonsBusy(false);
@@ -325,7 +419,12 @@ function renderReport(report) {
   `;
 
   // Metrics strip
-  const pufClicks = (counts.pufThumps || 0) + (counts.clicks || 0) + (counts.toneGlitches || 0);
+  const pufClicks =
+    (counts.pufThumps || 0) +
+    (counts.clicks || 0) +
+    (counts.toneGlitches || 0) +
+    (counts.channelDrops || 0) +
+    (counts.crackleBursts || 0);
   document.getElementById("metricsGrid").innerHTML = `
     <div class="metric">
       <div class="m-label">Dropouts / Gaps</div>
@@ -485,8 +584,10 @@ function drawWaveform() {
   const colorMap = {
     dropout: "#ef4444",
     tone_glitch: "#ef4444",
+    channel_drop: "#f43f5e",
     puf_thump: "#f97316",
     click_discontinuity: "#f97316",
+    crackle_burst: "#fb923c",
     wasapi_discontinuity: "#a855f7",
     packet_gap: "#a855f7",
     timestamp_error: "#a855f7",
@@ -581,7 +682,10 @@ async function runWinAction(actionName) {
 function handleFixAction(actionName) {
   if (actionName === "run_tone_test") {
     window.scrollTo({ top: 0, behavior: "smooth" });
-    startRecording("loopback", 440, 8);
+    startRecording("loopback", 440, 8, "tone");
+  } else if (actionName === "run_autofix") {
+    window.scrollTo({ top: 0, behavior: "smooth" });
+    runAutoFix("apply");
   } else {
     runWinAction(actionName);
   }

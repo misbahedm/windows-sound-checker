@@ -98,6 +98,8 @@ def main() -> int:
         "--hidden-import",
         "analyzer",
         "--hidden-import",
+        "audio_fix_switch",
+        "--hidden-import",
         "diagnostics",
         "--hidden-import",
         "server",

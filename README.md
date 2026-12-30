@@ -54,15 +54,19 @@ flowchart TD
 
 ## Key Features
 
-- **Native WASAPI Loopback Recorder** — Captures the exact digital output leaving Windows to your speakers/headphones, using a silent clock anchor so real-time silence dropouts are preserved accurately instead of skipped.
-- **Built-In Clean Tone Test (8s)** — Plays a pure 440 Hz sine wave and records it back simultaneously to separate **system-wide Windows/driver issues** from **browser/video player issues** in 8 seconds.
-- **Optional Microphone Capture** — Record what physically comes out of your speakers if the digital loopback stream is clean.
+- **5 Built-In Diagnostic Test Modes**:
+  - **Record Video / Speaker Output (WASAPI Loopback)** — Captures the exact digital output leaving Windows with a silent clock anchor so real-time silence dropouts are preserved accurately.
+  - **Clean Tone Test (440 Hz, 8s)** — Separates **system-wide Windows/driver issues** from **browser/video player issues** in 8 seconds.
+  - **Frequency Sweep Test (180–1800 Hz, 10s)** — Catches resampling artifacts, buzzing, stereo cutouts, and buffer phase tears.
+  - **Wake-Up "Puf-Puf" Pop Test (12s)** — Alternates tone and 2s silence cycles to expose codec sleep/wake DC pops.
+  - **Microphone Capture** — Record what physically comes out of your speakers if the digital loopback stream is clean.
 - **DSP Glitch & Stutter Detection**:
   - Audio dropouts / buffer underrun gaps
   - Low-frequency **"puf"** thumps / DC-offset pops
-  - Hard waveform clicks / buffer-cut discontinuities
-  - Digital clipping & periodic glitch cadence detection
-  - Pure tone purity percentage (during Clean Tone Test)
+  - Hard waveform clicks, **high-frequency crackle/static bursts**, and **one-sided Left/Right stereo channel cutouts**
+  - Digital clipping, **hardware audio clock drift (`ppm`)**, periodic glitch cadence, and pure tone purity %
+- **1-Click Auto-Fix Audio (Reversible)**:
+  - Automatically backs up your current Windows settings and fixes **CPU Low-Latency & Core Unpark** (`Idle Demote/Promote = 100%`, `Core Parking = 100%`, disk/USB/PCIe power), **PCI Audio Controller MSI Mode (`MSISupported = 1`)**, **Audio Codec D3 Idle Sleep**, **Windows Audio Enhancements**, and **Windows MPO (`OverlayTestMode = 5`)** with one click (after your Windows UAC approval) — plus **1-Click Restore Defaults**.
 - **Windows Audio Engine Telemetry**:
   - Captures official WASAPI `DATA_DISCONTINUITY`, `TIMESTAMP_ERROR`, hardware position jumps, and packet delivery stalls (`ms`)
   - Runs a concurrent high-resolution OS thread-scheduling jitter monitor to spot DPC/CPU stalls
@@ -70,7 +74,7 @@ flowchart TD
   - Zoomable waveform (`1x`–`8x`) with color-coded glitch markers
   - Built-in WAV playback with one-click **Jump to Glitch** buttons
   - Listening confirmation ("Heard live?" vs. "Heard in recorded WAV?") that automatically refines the diagnosis
-  - Local PC audio risk scan (installed audio drivers, **PCI Audio Controller MSI Interrupt Mode (`MSISupported`)**, **codec D3 idle power-saving sleep**, virtual audio drivers, sample rate, audio enhancements, power plan)
+  - Local PC audio risk scan (installed audio drivers, **PCI Audio Controller MSI Interrupt Mode (`MSISupported`)**, **codec D3 idle sleep**, **CPU deep-idle C-states**, **Windows MPO**, **VBS / Memory Integrity & BIOS SMI stall guidance**, **USB Wi-Fi DPC risk**, outdated network/GPU drivers, virtual audio drivers, sample rate, audio enhancements, power plan)
   - Saved recording history (`recordings/`) so you can compare **Before Fix** vs. **After Fix**
 
 ---
@@ -183,8 +187,9 @@ This verifies:
 
 ## Safety & Disclaimer
 
-- Sound Checker **never modifies your Windows registry, drivers, or system settings automatically**.
-- Quick-action buttons (`Sound Control Panel`, `Device Manager`, `Power Options`) simply open standard built-in Windows control panels so you stay in full control of any changes you make.
+- Sound Checker **never modifies your system in the background**. Changes are only made if you explicitly click **Auto-Fix Audio Now** (or **Restore Defaults**) and approve the standard Windows Administrator (UAC) prompt.
+- Before applying any Auto-Fix change, your original values are automatically backed up locally (`fix_backups/audio_fix_backup.json`) so you can click **Restore Defaults** anytime.
+- Quick-action buttons (`Sound Control Panel`, `Device Manager`, `Power Options`) simply open standard built-in Windows control panels.
 
 ---
 

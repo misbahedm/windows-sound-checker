@@ -175,35 +175,92 @@ def analyze_recording(
     active_wins = sum(1 for r in win_rms if r >= 0.004)
     active_pct = round((active_wins / max(1, n_wins)) * 100.0, 1)
 
-    # --- 2. Dropout / Buffer Underrun Detector ---
-    dropout_events: List[Dict[str, Any]] = []
-    # 2a. Full silent gap during active audio (5ms to 450ms)
-    i = 0
-    while i < n_wins:
-        if win_rms[i] < 0.0009:
-            j = i
-            while j < n_wins and win_rms[j] < 0.0009:
-                j += 1
-            gap_wins = j - i
-            gap_ms = gap_wins * 5.0
-            if 5.0 <= gap_ms <= 450.0 and i >= 6 and j <= n_wins - 6:
-                before_rms = sum(win_rms[max(0, i - 20):i]) / min(20, i)
-                after_rms = sum(win_rms[j:min(n_wins, j + 20)]) / min(20, n_wins - j)
-                immediate_before = max(win_rms[max(0, i - 3):i])
-                immediate_after = max(win_rms[j:min(n_wins, j + 3)])
-                if before_rms > 0.012 and after_rms > 0.012 and immediate_before > 0.015 and immediate_after > 0.015:
-                    dropout_events.append({
-                        "timeSec": round(i * 0.005, 3),
-                        "durationMs": round(gap_ms, 1),
-                        "type": "dropout",
-                        "label": "Audio Dropout / Buffer Gap",
+    # --- 1b. Stereo Left/Right Channel Cutout Detector ---
+    channel_drop_events: List[Dict[str, Any]] = []
+    if channels == 2 and n_wins > 20:
+        # Check every 20ms (4x 5ms windows) for one channel going dead while the other plays loudly
+        ch_step = win_size * 4
+        n_ch_wins = len(left) // ch_step
+        for cw in range(2, n_ch_wins - 2):
+            s0 = cw * ch_step
+            s1 = s0 + ch_step
+            l_seg = left[s0:s1]
+            r_seg = right[s0:s1]
+            l_rms = math.sqrt(sum((v / SCALE_16) ** 2 for v in l_seg) / ch_step)
+            r_rms = math.sqrt(sum((v / SCALE_16) ** 2 for v in r_seg) / ch_step)
+            # Only flag sudden one-sided cutout (previously both channels active, now one drops >24dB below other)
+            if (l_rms > 0.025 and r_rms < 0.0012) or (r_rms > 0.025 and l_rms < 0.0012):
+                # Check previous 20ms window to avoid intentional hard-panned stereo music tracks
+                p0 = (cw - 1) * ch_step
+                pl = math.sqrt(sum((v / SCALE_16) ** 2 for v in left[p0:s0]) / ch_step)
+                pr = math.sqrt(sum((v / SCALE_16) ** 2 for v in right[p0:s0]) / ch_step)
+                if pl > 0.015 and pr > 0.015:
+                    side = "Right" if r_rms < 0.0012 else "Left"
+                    channel_drop_events.append({
+                        "timeSec": round(cw * 0.02, 3),
+                        "durationMs": 20.0,
+                        "type": "channel_drop",
+                        "label": f"{side} Channel Cutout",
                         "severity": "high",
-                        "severityScore": 4.0,
-                        "detail": f"Sudden {gap_ms:.0f} ms silence dropout in the middle of active audio",
+                        "severityScore": 3.6,
+                        "detail": f"{side} stereo channel suddenly dropped out while opposite channel stayed active",
                     })
-            i = j
-        else:
-            i += 1
+
+    # --- 1c. High-Frequency Crackle / Static Burst Detector ---
+    crackle_events: List[Dict[str, Any]] = []
+    if n_wins > 24:
+        for w in range(6, n_wins - 6):
+            # Look for clusters of sharp micro-jumps inside a 5ms window (classic static/crackle)
+            if win_rms[w] > 0.006:
+                start = w * win_size
+                seg = mono[start : start + win_size]
+                spike_thresh = max(0.06, win_rms[w] * 2.4)
+                sharp_steps = sum(1 for k in range(1, len(seg)) if abs(seg[k] - seg[k - 1]) > spike_thresh)
+                if sharp_steps >= 6:
+                    nbr_diffs = statistics.median(win_max_diff[w - 6 : w - 1] + win_max_diff[w + 2 : w + 7])
+                    if win_max_diff[w] > max(0.09, nbr_diffs * 2.6):
+                        crackle_events.append({
+                            "timeSec": round(w * 0.005, 3),
+                            "durationMs": 5.0,
+                            "type": "crackle_burst",
+                            "label": "Static / Crackle Burst",
+                            "severity": "medium",
+                            "severityScore": 2.9,
+                            "detail": f"Detected {sharp_steps} rapid high-frequency impulse spikes in 5 ms",
+                        })
+
+    # --- 2. Dropout / Buffer Underrun Detector ---
+    test_pattern = str(telemetry.get("testPattern") or ("tone" if float(telemetry.get("toneHz") or 0) > 0 else "none")).lower()
+    dropout_events: List[Dict[str, Any]] = []
+    # Skip full-silence gap check during intentional wakeup silence cycles
+    if test_pattern != "wakeup":
+        # 2a. Full silent gap during active audio (5ms to 450ms)
+        i = 0
+        while i < n_wins:
+            if win_rms[i] < 0.0009:
+                j = i
+                while j < n_wins and win_rms[j] < 0.0009:
+                    j += 1
+                gap_wins = j - i
+                gap_ms = gap_wins * 5.0
+                if 5.0 <= gap_ms <= 450.0 and i >= 6 and j <= n_wins - 6:
+                    before_rms = sum(win_rms[max(0, i - 20):i]) / min(20, i)
+                    after_rms = sum(win_rms[j:min(n_wins, j + 20)]) / min(20, n_wins - j)
+                    immediate_before = max(win_rms[max(0, i - 3):i])
+                    immediate_after = max(win_rms[j:min(n_wins, j + 3)])
+                    if before_rms > 0.012 and after_rms > 0.012 and immediate_before > 0.015 and immediate_after > 0.015:
+                        dropout_events.append({
+                            "timeSec": round(i * 0.005, 3),
+                            "durationMs": round(gap_ms, 1),
+                            "type": "dropout",
+                            "label": "Audio Dropout / Buffer Gap",
+                            "severity": "high",
+                            "severityScore": 4.0,
+                            "detail": f"Sudden {gap_ms:.0f} ms silence dropout in the middle of active audio",
+                        })
+                i = j
+            else:
+                i += 1
 
     # 2b. Micro-dropouts (flatline digital zero runs >= 1.5ms inside loud audio)
     min_zero_samples = max(48, int(sample_rate * 0.0015))
@@ -268,16 +325,16 @@ def analyze_recording(
                     "detail": f"Abrupt DC/sub-bass impulse shift ({mean_jump:.3f} FS) characteristic of buffer reset or pop",
                 })
 
-    # --- 4. Clean Tone Purity Check (when built-in sine test was run) ---
+    # --- 4. Built-In Test Signal Purity Check (Clean Tone / Frequency Sweep / Wake-Up Pop) ---
     tone_hz = float(telemetry.get("toneHz") or 0.0)
     tone_events: List[Dict[str, Any]] = []
     tone_report: Optional[Dict[str, Any]] = None
-    if tone_hz > 0.0 and n_wins > 120:
+    if (test_pattern == "tone" or (test_pattern == "none" and tone_hz > 0.0)) and n_wins > 120:
         # Ignore first/last 250ms (fade edges)
         margin = 50
         stable_rms = win_rms[margin : n_wins - margin]
         med_tone_rms = statistics.median(stable_rms) if stable_rms else 0.0
-        expected_zcr_per_5ms = (tone_hz * 2.0) * 0.005  # 2 zero-crossings per cycle
+        expected_zcr_per_5ms = ((tone_hz or 440.0) * 2.0) * 0.005
         glitched_wins = 0
         if med_tone_rms > 0.01:
             for w in range(margin, n_wins - margin):
@@ -297,10 +354,47 @@ def analyze_recording(
                         "detail": f"Pure {tone_hz:.0f} Hz tone deviated (level {rms_dev*100:.0f}%, pitch/phase {zcr_dev*100:.0f}%)",
                     })
         tone_report = {
-            "toneHz": tone_hz,
+            "pattern": "tone",
+            "toneHz": tone_hz or 440.0,
             "medianRmsDb": _db(med_tone_rms),
             "glitchedWindows": glitched_wins,
             "purityPercent": round(max(0.0, 100.0 * (1.0 - glitched_wins / max(1, n_wins - 2 * margin))), 2),
+        }
+    elif test_pattern == "sweep" and n_wins > 120:
+        margin = 50
+        stable_rms = win_rms[margin : n_wins - margin]
+        med_rms = statistics.median(stable_rms) if stable_rms else 0.0
+        glitched_wins = 0
+        if med_rms > 0.01:
+            for w in range(margin, n_wins - margin):
+                rms_dev = abs(win_rms[w] - med_rms) / med_rms
+                if rms_dev > 0.25:
+                    glitched_wins += 1
+                    tone_events.append({
+                        "timeSec": round(w * 0.005, 3),
+                        "durationMs": 5.0,
+                        "type": "tone_glitch",
+                        "label": "Frequency Sweep Glitch / Level Drop",
+                        "severity": "high",
+                        "severityScore": 4.3,
+                        "detail": f"Continuous 180–1800 Hz sweep deviated in level by {rms_dev*100:.0f}%",
+                    })
+        tone_report = {
+            "pattern": "sweep",
+            "toneHz": 0,
+            "medianRmsDb": _db(med_rms),
+            "glitchedWindows": glitched_wins,
+            "purityPercent": round(max(0.0, 100.0 * (1.0 - glitched_wins / max(1, n_wins - 2 * margin))), 2),
+        }
+    elif test_pattern == "wakeup" and n_wins > 120:
+        active_level = [r for r in win_rms if r > 0.02]
+        med_rms = statistics.median(active_level) if active_level else 0.0
+        tone_report = {
+            "pattern": "wakeup",
+            "toneHz": 330.0,
+            "medianRmsDb": _db(med_rms),
+            "glitchedWindows": len(pop_events) + len(click_events),
+            "purityPercent": round(max(0.0, 100.0 - (len(pop_events) + len(click_events)) * 5.0), 1),
         }
 
     # --- 5. Merge Telemetry Events (WASAPI & OS Timer Jitter) ---
@@ -340,15 +434,17 @@ def analyze_recording(
     merged_dropouts = _merge_events(dropout_events, 0.04)
     merged_pops = _merge_events(pop_events, 0.06)
     merged_clicks = _merge_events(click_events, 0.06)
+    merged_ch_drops = _merge_events(channel_drop_events, 0.08)
+    merged_crackles = _merge_events(crackle_events, 0.08)
     merged_clips = _merge_events(clip_events, 0.08)
     merged_tone = _merge_events(tone_events, 0.05)
     merged_telem = _merge_events(telemetry_events, 0.08)
 
-    all_events = merged_dropouts + merged_pops + merged_clicks + merged_tone + merged_clips + merged_telem
+    all_events = merged_dropouts + merged_pops + merged_clicks + merged_ch_drops + merged_crackles + merged_tone + merged_clips + merged_telem
     all_events.sort(key=lambda e: e["timeSec"])
 
     # Correlate waveform glitches with WASAPI/timer stalls
-    waveform_glitches = merged_dropouts + merged_pops + merged_clicks + merged_tone
+    waveform_glitches = merged_dropouts + merged_pops + merged_clicks + merged_ch_drops + merged_crackles + merged_tone
     system_stalls = [e for e in merged_telem if e["type"] in ("packet_gap", "wasapi_discontinuity", "timer_stall", "device_pos_jump")]
     correlated_count = 0
     for wg in waveform_glitches:
@@ -390,6 +486,8 @@ def analyze_recording(
             "dropouts": len(merged_dropouts),
             "pufThumps": len(merged_pops),
             "clicks": len(merged_clicks),
+            "channelDrops": len(merged_ch_drops),
+            "crackleBursts": len(merged_crackles),
             "toneGlitches": len(merged_tone),
             "clipping": len(merged_clips),
             "wasapiDiscontinuities": int(telemetry.get("wasapiDiscontinuities", 0)),
@@ -398,6 +496,8 @@ def analyze_recording(
             "waveformTotal": len(waveform_glitches),
             "allTotal": len(all_events),
         },
+        "clockDriftPpm": round(float(telemetry.get("clockDriftPpm", 0.0)), 1),
+        "testPattern": test_pattern,
         "maxPacketGapMs": round(float(telemetry.get("maxPacketGapMs", 0.0)), 1),
         "maxTimerJitterMs": round(float(telemetry.get("maxTimerJitterMs", 0.0)), 1),
         "avgTimerJitterMs": round(float(telemetry.get("avgTimerJitterMs", 0.0)), 2),
@@ -466,6 +566,12 @@ def build_diagnosis(
         evidence.append(f"Detected {counts['pufThumps']} low-frequency 'puf' thump / DC-pop impulse(s).")
     if counts["clicks"] > 0:
         evidence.append(f"Detected {counts['clicks']} hard waveform click / buffer-cut discontinuity event(s).")
+    if counts.get("channelDrops", 0) > 0:
+        evidence.append(f"Detected {counts['channelDrops']} one-sided Left/Right stereo channel cutout(s) (common sign of loose 3.5mm jack or stereo codec glitch).")
+    if counts.get("crackleBursts", 0) > 0:
+        evidence.append(f"Detected {counts['crackleBursts']} high-frequency crackle / static burst(s).")
+    if abs(float(summary.get("clockDriftPpm", 0.0))) >= 1500.0:
+        evidence.append(f"Hardware audio clock drifted by {summary['clockDriftPpm']} ppm relative to wall clock (can cause video/audio desync or periodic buffer drops).")
     if counts["toneGlitches"] > 0 and summary.get("toneReport"):
         evidence.append(f"Pure {tone_hz:.0f} Hz test tone had {counts['toneGlitches']} distortion/stutter event(s) (purity {summary['toneReport']['purityPercent']}%).")
     if counts["wasapiDiscontinuities"] > 0:
@@ -560,6 +666,21 @@ def build_diagnosis(
         })
         return {"status": status, "whereIsProblem": where, "confidence": confidence, "headline": headline, "evidence": evidence, "fixes": fixes}
 
+    # Suggest 1-Click Auto-Fix right at the top whenever audio/DPC issues are detected
+    if status in ("critical", "warning", "hardware_suspect") or has_legacy_msi or has_codec_sleep or fx_enabled:
+        fixes.append({
+            "priority": "Auto-Fix (1-Click)",
+            "title": "Automatically Apply Core Windows Audio & DPC Latency Fixes",
+            "why": "Applies CPU Low-Latency & Core Unpark (Idle Demote/Promote=100%, Unpark=100%, USB/PCIe/Disk power), PCI Audio MSI Mode, Codec Idle-Sleep fix, Audio Enhancements OFF, and Windows MPO OFF in one click — with automatic backup and 1-click Restore Defaults.",
+            "steps": [
+                "Click 'Auto-Fix Audio Now' and approve the Windows Administrator (UAC) prompt.",
+                "CPU/DPC latency & Audio Enhancements take effect immediately; restart PC if prompted for MSI / MPO changes.",
+                "Run another 8s Clean Tone Test to verify the improvement (or click 'Restore Defaults' anytime to undo).",
+            ],
+            "action": "run_autofix",
+            "actionLabel": "Auto-Fix Audio Now",
+        })
+
     # Suggest Clean Tone Test if they only did video loopback so far
     if tone_hz <= 0 and mode == "loopback":
         fixes.append({
@@ -650,6 +771,20 @@ def build_diagnosis(
             ],
             "action": "open_power",
             "actionLabel": "Open Power Options",
+        })
+
+    # Invisible Ring -1 (VBS/HVCI) & Ring -2 (BIOS SMI) stall fix card
+    extra_risks = diagnostics.get("extraRisks", {})
+    if has_timer_stalls or extra_risks.get("hvciEnabled") or extra_risks.get("vbsEnabled"):
+        fixes.append({
+            "priority": "Advanced Fix (If 10–20 ms Stalls Persist)",
+            "title": "Eliminate Hidden BIOS SMI & Hypervisor (VBS / Memory Integrity) Stalls",
+            "why": "If Windows drivers look fast (<0.5 ms in LatencyMon) yet you still see 10–20 ms scheduling stalls, something below Windows (BIOS System Management Interrupts or VBS/Hyper-V VM-exits on older CPUs) is halting CPU 0.",
+            "steps": [
+                "In BIOS (Advanced Mode): test disabling CPU C-States (C1E, C3/C6/C7/C8/C10), Legacy USB Support (keep XHCI Hand-off Enabled), and unused Internal Graphics (if using a dedicated GPU).",
+                "Optional (Security Trade-off): If stalls still exceed 10 ms, test turning OFF Windows Security -> Device Security -> Core Isolation -> Memory Integrity (and BIOS VT-d / 'bcdedit /set hypervisorlaunchtype off'). Note: only keep VBS/Memory Integrity off if it fixes severe stalls, and avoid untrusted downloads.",
+                "Re-test with LatencyMon & Sound Checker — interrupt-to-process latency should drop below 500 µs (0.5 ms).",
+            ],
         })
 
     # Browser / Video player hardware acceleration

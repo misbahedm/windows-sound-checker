@@ -17,6 +17,7 @@ SRC_DIR = Path(__file__).resolve().parent
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
+import audio_fix_switch  # noqa: E402
 import diagnostics  # noqa: E402
 import server  # noqa: E402
 
@@ -193,7 +194,13 @@ def main() -> int:
     parser.add_argument("--no-browser", action="store_true")
     parser.add_argument("--self-test", action="store_true")
     parser.add_argument("--self-test-out", default="")
+    parser.add_argument("--autofix-worker", choices=["apply", "restore"], default="")
+    parser.add_argument("--opts-file", default="")
+    parser.add_argument("--result-file", default="")
     args = parser.parse_args()
+
+    if args.autofix_worker:
+        return audio_fix_switch.execute_worker_command(args.autofix_worker, args.opts_file, args.result_file)
 
     if args.self_test:
         return run_self_test(args.self_test_out)

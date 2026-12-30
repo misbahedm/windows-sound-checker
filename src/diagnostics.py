@@ -413,6 +413,113 @@ def get_codec_power_settings() -> List[Dict[str, Any]]:
     return findings
 
 
+def get_extra_latency_risks() -> Dict[str, Any]:
+    """Detect Windows MPO, USB Wi-Fi adapters, old network/GPU drivers, and CPU idle thresholds."""
+    mpo_disabled = False
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows\Dwm") as k:
+            v, _ = winreg.QueryValueEx(k, "OverlayTestMode")
+            mpo_disabled = int(v) == 5
+    except OSError:
+        pass
+
+    usb_wifi = []
+    old_net_drivers = []
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\Class\{4d36e972-e325-11ce-bfc1-08002be10318}") as root:
+            for i in range(40):
+                try:
+                    sk = winreg.EnumKey(root, i)
+                except OSError:
+                    break
+                if not sk.isdigit():
+                    continue
+                try:
+                    with winreg.OpenKey(root, sk) as k:
+                        desc = _read_reg_str(k, "DriverDesc")
+                        dt = _read_reg_str(k, "DriverDate")
+                        dl = desc.lower()
+                        if "usb" in dl and any(w in dl for w in ("wireless", "wi-fi", "wifi", "8812", "8811", "8821", "wlan")):
+                            if desc not in usb_wifi:
+                                usb_wifi.append(desc)
+                        if any(w in dl for w in ("realtek", "intel", "killer", "ethernet", "gbe", "wi-fi", "wireless")) and any(y in dt for y in ("2016", "2017", "2018", "2019", "2020")):
+                            entry = f"{desc} ({dt})"
+                            if entry not in old_net_drivers:
+                                old_net_drivers.append(entry)
+                except OSError:
+                    continue
+    except OSError:
+        pass
+
+    old_gpu_drivers = []
+    has_nvidia_or_amd = False
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}") as root:
+            for i in range(12):
+                try:
+                    sk = winreg.EnumKey(root, i)
+                except OSError:
+                    break
+                if not sk.isdigit():
+                    continue
+                try:
+                    with winreg.OpenKey(root, sk) as k:
+                        desc = _read_reg_str(k, "DriverDesc")
+                        dt = _read_reg_str(k, "DriverDate")
+                        dl = desc.lower()
+                        if "nvidia" in dl or "amd" in dl or "radeon" in dl:
+                            has_nvidia_or_amd = True
+                        if desc and any(y in dt for y in ("2017", "2018", "2019", "2020", "2021")):
+                            old_gpu_drivers.append(f"{desc} ({dt})")
+                except OSError:
+                    continue
+    except OSError:
+        pass
+
+    hvci_enabled = False
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity") as k:
+            hvci_enabled = int(winreg.QueryValueEx(k, "Enabled")[0]) == 1
+    except OSError:
+        pass
+
+    vbs_enabled = False
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\DeviceGuard") as k:
+            vbs_enabled = int(winreg.QueryValueEx(k, "EnableVirtualizationBasedSecurity")[0]) == 1
+    except OSError:
+        pass
+
+    # Check CPU Idle Demote threshold via powercfg (matches DPC latency fix!)
+    idle_demote = -1
+    try:
+        proc = subprocess.run(
+            ["powercfg", "/qh", "SCHEME_CURRENT", "54533251-82be-4824-96c1-47b60b740d00", "4b92d758-5a24-4851-a470-815d78aee119"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        if proc.returncode == 0:
+            import re as _re
+            m = _re.search(r"Current AC Power Setting Index:\s*0x([0-9a-fA-F]+)", proc.stdout or "")
+            if m:
+                idle_demote = int(m.group(1), 16)
+    except Exception:
+        pass
+
+    return {
+        "mpoDisabled": mpo_disabled,
+        "hasDedicatedGpu": has_nvidia_or_amd,
+        "usbWifiAdapters": usb_wifi,
+        "oldNetworkDrivers": old_net_drivers,
+        "oldGpuDrivers": old_gpu_drivers,
+        "hvciEnabled": hvci_enabled,
+        "vbsEnabled": vbs_enabled,
+        "cpuIdleDemotePercent": idle_demote,
+    }
+
+
 def detect_risk_flags(
     wasapi: Dict[str, Any],
     drivers: List[Dict[str, str]],
@@ -421,11 +528,68 @@ def detect_risk_flags(
     sys_stats: Dict[str, Any],
     pci_audio_msi: List[Dict[str, Any]] = None,
     codec_power: List[Dict[str, Any]] = None,
+    extra_risks: Dict[str, Any] = None,
 ) -> List[Dict[str, str]]:
     """Identify known Windows audio trouble spots on this machine."""
     flags: List[Dict[str, str]] = []
     pci_audio_msi = pci_audio_msi or []
     codec_power = codec_power or []
+    extra_risks = extra_risks or {}
+
+    if extra_risks.get("cpuIdleDemotePercent", -1) not in (-1, 100):
+        flags.append({
+            "severity": "warning",
+            "title": f"CPU Deep-Idle C-State Switching Active (Idle Demote = {extra_risks['cpuIdleDemotePercent']}%)",
+            "detail": (
+                "Default CPU idle demote/promote thresholds allow cores to drop into deep C-states between audio packets, "
+                "causing 12–20 ms DPC latency stalls. Click 'Auto-Fix Audio Now' to set Idle Demote/Promote & Core Unpark to 100%."
+            ),
+        })
+
+    if extra_risks.get("hasDedicatedGpu") and not extra_risks.get("mpoDisabled"):
+        flags.append({
+            "severity": "warning",
+            "title": "Windows Multi-Plane Overlay (MPO) Enabled (Chrome/YouTube Stutter Risk)",
+            "detail": (
+                "Windows MPO flips GPU display layers when scrolling or hovering video controls in Chrome/Edge, "
+                "causing brief audio/video hitches on NVIDIA & AMD GPUs. Click 'Auto-Fix Audio Now' to disable MPO safely."
+            ),
+        })
+
+    for wdev in extra_risks.get("usbWifiAdapters", [])[:2]:
+        flags.append({
+            "severity": "info",
+            "title": f"USB Wi-Fi Adapter Detected: {wdev}",
+            "detail": (
+                "USB Wi-Fi dongles frequently trigger ndis.sys / USBXHCI DPC latency spikes during YouTube video bursts. "
+                "Test pausing Wi-Fi / trying Ethernet if stutters happen mainly during online video streaming."
+            ),
+        })
+
+    if extra_risks.get("oldNetworkDrivers"):
+        flags.append({
+            "severity": "warning",
+            "title": f"Outdated Network Driver: {extra_risks['oldNetworkDrivers'][0]}",
+            "detail": "Very old network drivers can cause high ndis.sys DPC latency spikes during video streaming. Updating them often clears audio stutters.",
+        })
+
+    if extra_risks.get("hvciEnabled") or extra_risks.get("vbsEnabled"):
+        flags.append({
+            "severity": "info",
+            "title": "Virtualization-Based Security (VBS / Memory Integrity) Configured",
+            "detail": (
+                "On older CPUs (e.g. 8th–10th gen Intel) running Windows 11, VBS/Memory Integrity or BIOS SMI settings "
+                "(VT-d, C-States, Legacy USB) can cause 10–20 ms interrupt-to-DPC stalls even when all drivers look fast. "
+                "Sound Checker never disables security features automatically — check LatencyMon before changing VBS/HVCI."
+            ),
+        })
+
+    if extra_risks.get("oldGpuDrivers"):
+        flags.append({
+            "severity": "info",
+            "title": f"Outdated Graphics Driver Present: {extra_risks['oldGpuDrivers'][0]}",
+            "detail": "Old secondary/integrated GPU drivers can interfere with browser hardware video decoding. Update or disable unused integrated graphics in Device Manager.",
+        })
 
     legacy_irq_controllers = [c for c in pci_audio_msi if c.get("msiSupported") == 0]
     if legacy_irq_controllers:
@@ -555,7 +719,8 @@ def collect_full_diagnostics() -> Dict[str, Any]:
     sys_stats = get_audio_services_and_processes()
     pci_audio_msi = get_audio_controller_msi_status()
     codec_power = get_codec_power_settings()
-    risk_flags = detect_risk_flags(wasapi, drivers, power, fx, sys_stats, pci_audio_msi, codec_power)
+    extra_risks = get_extra_latency_risks()
+    risk_flags = detect_risk_flags(wasapi, drivers, power, fx, sys_stats, pci_audio_msi, codec_power, extra_risks)
 
     return {
         "os": {
@@ -571,6 +736,7 @@ def collect_full_diagnostics() -> Dict[str, Any]:
         "audioEnhancements": fx,
         "pciAudioMsi": pci_audio_msi,
         "codecPower": codec_power,
+        "extraRisks": extra_risks,
         "system": sys_stats,
         "riskFlags": risk_flags,
     }

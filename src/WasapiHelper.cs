@@ -499,6 +499,7 @@ namespace SoundChecker
             string stopFile = "";
             double durationSec = 10.0;
             double toneHz = 0.0;
+            string testPattern = "none";
 
             for (int i = 1; i < args.Length; i++)
             {
@@ -509,8 +510,11 @@ namespace SoundChecker
                 else if (a == "--telemetry" && i + 1 < args.Length) outTelemetry = args[++i];
                 else if (a == "--duration" && i + 1 < args.Length) durationSec = double.Parse(args[++i], CultureInfo.InvariantCulture);
                 else if (a == "--tone-hz" && i + 1 < args.Length) toneHz = double.Parse(args[++i], CultureInfo.InvariantCulture);
+                else if (a == "--test-pattern" && i + 1 < args.Length) testPattern = args[++i].ToLowerInvariant();
                 else if (a == "--stop-file" && i + 1 < args.Length) stopFile = args[++i];
             }
+            if (testPattern == "none" && toneHz > 0.0) testPattern = "tone";
+            if (testPattern == "tone" && toneHz <= 0.0) toneHz = 440.0;
 
             if (string.IsNullOrEmpty(outWav))
             {
@@ -672,10 +676,12 @@ namespace SoundChecker
                 if (anchorRenderClient != null && renderService != null && renderFmt != null)
                 {
                     double localToneHz = toneHz;
+                    string localPattern = testPattern;
                     double totalDur = durationSec;
                     renderThread = new Thread(() =>
                     {
                         long sampleIndex = 0;
+                        double phase = 0.0;
                         double sr = renderFmt.SampleRate;
                         int ch = renderFmt.Channels;
                         bool isFlt = renderFmt.IsFloat;
@@ -701,13 +707,13 @@ namespace SoundChecker
                                 IntPtr pData;
                                 if (renderService.GetBuffer(avail, out pData) == 0 && pData != IntPtr.Zero)
                                 {
-                                    if (localToneHz <= 0.0)
+                                    if (localPattern == "none" && localToneHz <= 0.0)
                                     {
                                         renderService.ReleaseBuffer(avail, AUDCLNT_BUFFERFLAGS_SILENT);
                                     }
                                     else
                                     {
-                                        FillToneBuffer(pData, avail, ch, isFlt, bps, sr, localToneHz, ref sampleIndex, fadeSamples, totalToneSamples);
+                                        FillToneBuffer(pData, avail, ch, isFlt, bps, sr, localToneHz, localPattern, ref sampleIndex, ref phase, fadeSamples, totalToneSamples);
                                         renderService.ReleaseBuffer(avail, 0);
                                     }
                                 }
@@ -906,7 +912,7 @@ namespace SoundChecker
                         mode, resolvedId, deviceName, adapterName, fmt,
                         outSampleRate, outChannels, actualDurationSec, totalFramesCaptured,
                         defaultPeriodHns / 10000.0, minPeriodHns / 10000.0, capBufFrames,
-                        toneHz, totalPackets, silentPacketCount, discontinuityCount,
+                        toneHz, testPattern, totalPackets, silentPacketCount, discontinuityCount,
                         timestampErrorCount, maxPacketGapMs, maxRawPeak, clippedSamples,
                         avgTimerJitterMs, maxTimerJitterMs, timerSamples,
                         wasapiEvents, jitterSpikes);
@@ -937,9 +943,9 @@ namespace SoundChecker
 
         private static void FillToneBuffer(
             IntPtr pData, uint frames, int channels, bool isFloat, int bitsPerSample,
-            double sampleRate, double toneHz, ref long sampleIndex, int fadeSamples, long totalSamples)
+            double sampleRate, double toneHz, string testPattern, ref long sampleIndex, ref double phase, int fadeSamples, long totalSamples)
         {
-            const double amplitude = 0.25; // -12 dBFS clean sine wave
+            const double amplitude = 0.25; // -12 dBFS clean test signal
             int bytesPerSample = bitsPerSample / 8;
             int totalBytes = (int)frames * channels * bytesPerSample;
             byte[] buf = new byte[totalBytes];
@@ -958,7 +964,33 @@ namespace SoundChecker
                     env = rem > 0 ? ((double)rem / fadeSamples) : 0.0;
                 }
 
-                double val = Math.Sin(2.0 * Math.PI * toneHz * sampleIndex / sampleRate) * amplitude * env;
+                double freq = toneHz > 0 ? toneHz : 440.0;
+                if (testPattern == "sweep")
+                {
+                    // Smooth logarithmic sweep from 180 Hz -> 1800 Hz
+                    double progress = totalSamples > 0 ? Math.Max(0.0, Math.Min(1.0, (double)sampleIndex / totalSamples)) : 0.0;
+                    freq = 180.0 * Math.Pow(10.0, progress);
+                }
+                else if (testPattern == "wakeup")
+                {
+                    // 3.5s cycle: 1.5s smooth 330 Hz tone + 2.0s complete silence (triggers codec sleep/wake 'puf' pops!)
+                    freq = 330.0;
+                    double tInCycle = (sampleIndex / sampleRate) % 3.5;
+                    if (tInCycle >= 1.5)
+                    {
+                        env = 0.0;
+                    }
+                    else
+                    {
+                        double edge = 0.025;
+                        if (tInCycle < edge) env = Math.Min(env, tInCycle / edge);
+                        else if (tInCycle > 1.5 - edge) env = Math.Min(env, (1.5 - tInCycle) / edge);
+                    }
+                }
+
+                phase += (2.0 * Math.PI * freq) / sampleRate;
+                if (phase > 2.0 * Math.PI) phase -= 2.0 * Math.PI;
+                double val = Math.Sin(phase) * amplitude * env;
                 sampleIndex++;
 
                 for (int c = 0; c < channels; c++)
@@ -1094,12 +1126,16 @@ namespace SoundChecker
         private static string BuildTelemetryJson(
             string mode, string deviceId, string deviceName, string adapterName, MixFormatInfo fmt,
             int outSampleRate, int outChannels, double actualDurationSec, long totalFrames,
-            double defaultPeriodMs, double minPeriodMs, uint bufferFrames, double toneHz,
+            double defaultPeriodMs, double minPeriodMs, uint bufferFrames, double toneHz, string testPattern,
             int totalPackets, int silentPackets, int discontinuities, int timestampErrors,
             double maxPacketGapMs, double maxRawPeak, long clippedSamples,
             double avgTimerJitterMs, double maxTimerJitterMs, long timerSamples,
             List<TelemetryEvent> wasapiEvents, List<TelemetryEvent> jitterSpikes)
         {
+            double audioDurSec = outSampleRate > 0 ? ((double)totalFrames / outSampleRate) : 0.0;
+            double clockDriftPpm = (actualDurationSec > 1.0 && audioDurSec > 0.0)
+                ? (((audioDurSec - actualDurationSec) / actualDurationSec) * 1000000.0)
+                : 0.0;
             var sb = new StringBuilder();
             sb.Append("{");
             sb.Append("\"mode\":").Append(JsonString(mode)).Append(",");
@@ -1114,11 +1150,13 @@ namespace SoundChecker
             sb.Append("\"wavChannels\":").Append(outChannels).Append(",");
             sb.Append("\"durationSec\":").Append(FormatDouble(actualDurationSec)).Append(",");
             sb.Append("\"totalFrames\":").Append(totalFrames).Append(",");
-            sb.Append("\"audioDurationSec\":").Append(FormatDouble(outSampleRate > 0 ? (double)totalFrames / outSampleRate : 0)).Append(",");
+            sb.Append("\"audioDurationSec\":").Append(FormatDouble(audioDurSec)).Append(",");
+            sb.Append("\"clockDriftPpm\":").Append(FormatDouble(clockDriftPpm)).Append(",");
             sb.Append("\"defaultPeriodMs\":").Append(FormatDouble(defaultPeriodMs)).Append(",");
             sb.Append("\"minPeriodMs\":").Append(FormatDouble(minPeriodMs)).Append(",");
             sb.Append("\"bufferFrames\":").Append(bufferFrames).Append(",");
             sb.Append("\"toneHz\":").Append(FormatDouble(toneHz)).Append(",");
+            sb.Append("\"testPattern\":").Append(JsonString(testPattern)).Append(",");
             sb.Append("\"totalPackets\":").Append(totalPackets).Append(",");
             sb.Append("\"silentPackets\":").Append(silentPackets).Append(",");
             sb.Append("\"wasapiDiscontinuities\":").Append(discontinuities).Append(",");

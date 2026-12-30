@@ -57,29 +57,49 @@
           <div class="capture-option">
             <div>
               <h3>Record Video / Speaker Output</h3>
-              <p>Play your video where the <strong>"puf puf" / buffering stutter</strong> happens, then click Start. Captures the exact Windows digital output + audio engine glitches.</p>
+              <p>Play your video where the <strong>"puf puf" / buffering stutter</strong> happens, then click Start. Captures Windows digital output + audio engine glitches.</p>
             </div>
-            <button id="btnRecordLoopback" class="btn btn-primary" onclick="startRecording('loopback', 0)">
+            <button id="btnRecordLoopback" class="btn btn-primary" onclick="startRecording('loopback', 0, null, 'none')">
               Record Output Audio
             </button>
           </div>
 
           <div class="capture-option">
             <div>
-              <h3>Built-In Clean Tone Test (8s)</h3>
-              <p>Plays a pure 440 Hz tone and records it back. Instantly separates a <strong>Windows/driver problem</strong> from a <strong>browser/video player problem</strong>.</p>
+              <h3>Clean Tone Test (440 Hz, 8s)</h3>
+              <p>Plays a pure 440 Hz sine wave and records it back. Separates <strong>Windows/driver issues</strong> from <strong>browser/video player issues</strong>.</p>
             </div>
-            <button id="btnRecordTone" class="btn btn-tone" onclick="startRecording('loopback', 440, 8)">
+            <button id="btnRecordTone" class="btn btn-tone" onclick="startRecording('loopback', 440, 8, 'tone')">
               Run 8s Clean Tone Test
             </button>
           </div>
 
           <div class="capture-option">
             <div>
-              <h3>Record Physical Speaker (Mic)</h3>
-              <p>If digital output looks clean but you still hear pops out of your speaker, hold your mic near the speaker and capture what physically comes out.</p>
+              <h3>Frequency Sweep Test (10s)</h3>
+              <p>Plays a smooth <strong>180–1800 Hz sweep</strong> to catch resampling glitches, buzzing, stereo channel cutouts, and buffer phase tears.</p>
             </div>
-            <button id="btnRecordMic" class="btn" onclick="startRecording('mic', 0)">
+            <button id="btnRecordSweep" class="btn btn-purple" onclick="startRecording('loopback', 0, 10, 'sweep')">
+              Run 10s Sweep Test
+            </button>
+          </div>
+
+          <div class="capture-option">
+            <div>
+              <h3>Wake-Up "Puf-Puf" Pop Test (12s)</h3>
+              <p>Alternates <strong>tone &amp; 2s silence</strong> (3 cycles) to trigger audio codec sleep/wake DC pops and delayed start glitches.</p>
+            </div>
+            <button id="btnRecordWakeup" class="btn btn-tone" onclick="startRecording('loopback', 330, 12, 'wakeup')">
+              Run 12s Wake-Up Pop Test
+            </button>
+          </div>
+
+          <div class="capture-option">
+            <div>
+              <h3>Record Physical Speaker (Mic)</h3>
+              <p>If digital output is clean but you still hear pops out of your speaker, hold your mic near the speaker to capture what physically comes out.</p>
+            </div>
+            <button id="btnRecordMic" class="btn" onclick="startRecording('mic', 0, null, 'none')">
               Record Microphone
             </button>
           </div>
@@ -193,6 +213,41 @@
 
     <!-- Right Sidebar -->
     <aside class="col-side">
+      <section class="card">
+        <div class="card-title">
+          <span>1-Click Auto-Fix Audio</span>
+          <span class="badge badge-amber" id="autofixBadge">Scanning...</span>
+        </div>
+        <div class="muted">Automatically fixes CPU/DPC stalls, PCI Audio MSI mode, codec sleep, audio enhancements &amp; Windows MPO (with backup &amp; 1-click undo).</div>
+        <div class="autofix-list">
+          <div class="autofix-row">
+            <label><input type="checkbox" id="afDpc" checked /> CPU Low-Latency &amp; Unpark</label>
+            <span id="afDpcStat" class="muted">...</span>
+          </div>
+          <div class="autofix-row">
+            <label><input type="checkbox" id="afMsi" checked /> PCI Audio MSI Mode</label>
+            <span id="afMsiStat" class="muted">...</span>
+          </div>
+          <div class="autofix-row">
+            <label><input type="checkbox" id="afCodec" checked /> Disable Codec D3 Sleep</label>
+            <span id="afCodecStat" class="muted">...</span>
+          </div>
+          <div class="autofix-row">
+            <label><input type="checkbox" id="afFx" checked /> Disable Audio Enhancements</label>
+            <span id="afFxStat" class="muted">...</span>
+          </div>
+          <div class="autofix-row">
+            <label><input type="checkbox" id="afMpo" checked /> Disable Windows MPO</label>
+            <span id="afMpoStat" class="muted">...</span>
+          </div>
+        </div>
+        <div style="display:flex; gap:8px;">
+          <button id="btnAutoFixApply" class="btn btn-success" style="flex:1;" onclick="runAutoFix('apply')">Auto-Fix Audio Now</button>
+          <button id="btnAutoFixRestore" class="btn btn-sm" onclick="runAutoFix('restore')">Restore Defaults</button>
+        </div>
+        <div id="autofixLog" class="autofix-log"></div>
+      </section>
+
       <section class="card">
         <div class="card-title">
           <span>PC Audio Risk Scan</span>

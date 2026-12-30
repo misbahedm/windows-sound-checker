@@ -132,6 +132,34 @@ def test_dsp_analyzer_synthetic() -> None:
         assert rep_gl["diagnosis"]["status"] == "critical", rep_gl["diagnosis"]
         print("[PASS] Synthetic DSP & diagnosis tests passed:", c)
 
+        # 3. Stereo one-sided channel cutout + crackle burst test
+        stereo_wav = tmp_dir / "stereo_cutout.wav"
+        stereo_pcm = array.array("h")
+        for i in range(int(sr * 1.5)):
+            val = int(round(0.25 * math.sin(2.0 * math.pi * 440.0 * i / sr) * 32767.0))
+            # Right channel drops out between 0.50s and 0.60s
+            r_val = 0 if int(0.50 * sr) <= i < int(0.60 * sr) else val
+            # Inject sharp crackle cluster around 1.00s
+            if int(1.00 * sr) <= i < int(1.004 * sr) and (i % 12 == 0):
+                val = 22000 if (i % 24 == 0) else -22000
+                r_val = val
+            stereo_pcm.append(val)
+            stereo_pcm.append(r_val)
+        with wave.open(str(stereo_wav), "wb") as wf:
+            wf.setnchannels(2)
+            wf.setsampwidth(2)
+            wf.setframerate(sr)
+            wf.writeframes(stereo_pcm.tobytes())
+        rep_st = analyzer.analyze_recording(
+            stereo_wav,
+            {"mode": "loopback", "toneHz": 0.0, "deviceName": "Stereo Speakers", "defaultPeriodMs": 10.0, "maxPacketGapMs": 10.5, "maxTimerJitterMs": 1.0, "wasapiDiscontinuities": 0, "wasapiEvents": [], "jitterSpikes": []},
+            {"riskFlags": []},
+        )
+        sc = rep_st["summary"]["counts"]
+        assert sc["channelDrops"] >= 1, f"Expected stereo channel drop, got {sc}"
+        assert sc["crackleBursts"] >= 1, f"Expected crackle burst, got {sc}"
+        print("[PASS] Stereo channel cutout & crackle burst tests passed:", sc)
+
 
 def test_diagnostics_and_live_wasapi_manager() -> None:
     diag = diagnostics.collect_full_diagnostics()
@@ -214,7 +242,11 @@ def test_http_handler_routes() -> None:
     h_stat = _MockHandler("GET", "/api/record/status")
     h_stat.do_GET()
     assert h_stat.responses[0] == 200 and json.loads(h_stat.wfile.getvalue().decode())["state"] == "idle"
-    print("[PASS] HTTP handler routes verified")
+
+    h_af = _MockHandler("GET", "/api/autofix/status")
+    h_af.do_GET()
+    assert h_af.responses[0] == 200 and "dpcPower" in json.loads(h_af.wfile.getvalue().decode())
+    print("[PASS] HTTP handler routes (including /api/autofix/status) verified")
 
 
 if __name__ == "__main__":

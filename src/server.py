@@ -21,6 +21,7 @@ SRC_DIR = Path(__file__).resolve().parent
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 import analyzer  # noqa: E402
+import audio_fix_switch  # noqa: E402
 import diagnostics  # noqa: E402
 
 BASE_DIR = diagnostics.get_resource_base_dir()
@@ -61,7 +62,15 @@ class RecordingManager:
                 "report": self.latest_report if self.state == "done" else None,
             }
 
-    def start(self, mode: str, device_id: str, duration_sec: float, tone_hz: float, label: str = "") -> Dict[str, Any]:
+    def start(
+        self,
+        mode: str,
+        device_id: str,
+        duration_sec: float,
+        tone_hz: float,
+        label: str = "",
+        test_pattern: str = "none",
+    ) -> Dict[str, Any]:
         with self.lock:
             if self.state in ("recording", "analyzing"):
                 raise RuntimeError("A recording is already in progress.")
@@ -72,9 +81,12 @@ class RecordingManager:
             mode = "mic" if mode == "mic" else "loopback"
             duration_sec = max(2.0, min(60.0, float(duration_sec)))
             tone_hz = max(0.0, min(2000.0, float(tone_hz)))
+            test_pattern = test_pattern.lower() if test_pattern in ("none", "tone", "sweep", "wakeup") else "none"
+            if test_pattern == "none" and tone_hz > 0:
+                test_pattern = "tone"
 
             stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-            tag = "tone" if tone_hz > 0 else mode
+            tag = test_pattern if test_pattern != "none" else mode
             rec_id = f"rec_{stamp}_{tag}"
 
             self.state = "recording"
@@ -91,7 +103,7 @@ class RecordingManager:
 
         t = threading.Thread(
             target=self._run_worker,
-            args=(rec_id, mode, device_id, duration_sec, tone_hz, label, self.stop_file),
+            args=(rec_id, mode, device_id, duration_sec, tone_hz, test_pattern, label, self.stop_file),
             daemon=True,
         )
         t.start()
@@ -110,6 +122,7 @@ class RecordingManager:
         device_id: str,
         duration_sec: float,
         tone_hz: float,
+        test_pattern: str,
         label: str,
         stop_file: Path,
     ) -> None:
@@ -135,6 +148,8 @@ class RecordingManager:
             cmd.extend(["--device", device_id])
         if tone_hz > 0:
             cmd.extend(["--tone-hz", str(tone_hz)])
+        if test_pattern != "none":
+            cmd.extend(["--test-pattern", test_pattern])
 
         try:
             proc = subprocess.run(
@@ -165,17 +180,27 @@ class RecordingManager:
             report = analyzer.analyze_recording(wav_path, telemetry, diag_snapshot, {})
             report["id"] = rec_id
             report["createdAt"] = datetime.datetime.now().isoformat(timespec="seconds")
-            report["label"] = label.strip() or (
-                f"Clean Tone Test ({int(tone_hz)} Hz)" if tone_hz > 0 else (
-                    "Speaker Output Capture (Loopback)" if mode == "loopback" else "Microphone Capture"
+            default_label = (
+                "Frequency Sweep Test (180–1800 Hz)"
+                if test_pattern == "sweep"
+                else (
+                    "Wake-Up 'Puf-Puf' Pop Test"
+                    if test_pattern == "wakeup"
+                    else (
+                        f"Clean Tone Test ({int(tone_hz or 440)} Hz)"
+                        if test_pattern == "tone" or tone_hz > 0
+                        else ("Speaker Output Capture (Loopback)" if mode == "loopback" else "Microphone Capture")
+                    )
                 )
             )
+            report["label"] = label.strip() or default_label
             report["wavFile"] = wav_path.name
             report["diagnosticsSnapshot"] = {
                 "powerPlan": diag_snapshot.get("powerPlan"),
                 "audioEnhancements": diag_snapshot.get("audioEnhancements"),
                 "pciAudioMsi": diag_snapshot.get("pciAudioMsi"),
                 "codecPower": diag_snapshot.get("codecPower"),
+                "extraRisks": diag_snapshot.get("extraRisks"),
                 "riskFlags": diag_snapshot.get("riskFlags"),
             }
 
@@ -315,6 +340,10 @@ class SoundCheckerHandler(BaseHTTPRequestHandler):
             self._send_json(diagnostics.collect_full_diagnostics())
             return
 
+        if path == "/api/autofix/status":
+            self._send_json(audio_fix_switch.scan_all_status())
+            return
+
         if path == "/api/record/status":
             self._send_json(MANAGER.get_status())
             return
@@ -361,6 +390,7 @@ class SoundCheckerHandler(BaseHTTPRequestHandler):
                     duration_sec=float(body.get("durationSec", 15)),
                     tone_hz=float(body.get("toneHz", 0)),
                     label=str(body.get("label", "")),
+                    test_pattern=str(body.get("testPattern", "none")),
                 )
                 self._send_json(status)
             except Exception as exc:
@@ -374,6 +404,23 @@ class SoundCheckerHandler(BaseHTTPRequestHandler):
         if path == "/api/action":
             act = str(body.get("action", ""))
             res = run_safe_windows_action(act)
+            self._send_json(res, 200 if res.get("ok") else 400)
+            return
+
+        if path == "/api/autofix/apply":
+            opts = {
+                "dpcPower": bool(body.get("dpcPower", True)),
+                "pciMsi": bool(body.get("pciMsi", True)),
+                "codecSleep": bool(body.get("codecSleep", True)),
+                "audioFx": bool(body.get("audioFx", True)),
+                "mpo": bool(body.get("mpo", True)),
+            }
+            res = audio_fix_switch.run_autofix_with_elevation("apply", opts)
+            self._send_json(res, 200 if res.get("ok") else 400)
+            return
+
+        if path == "/api/autofix/restore":
+            res = audio_fix_switch.run_autofix_with_elevation("restore")
             self._send_json(res, 200 if res.get("ok") else 400)
             return
 
